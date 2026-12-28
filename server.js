@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 'use strict';
 
 // Cockpit Tools 上号器 —— 入口。
@@ -54,6 +55,66 @@ function resolveDataDir({ preferred = preferredDataDir, env = process.env, fallb
     return { dir: fallbackDir, notice: `程序目录不可写，数据改存到：${fallbackDir}` };
   }
   throw new Error(`数据目录不可写：${preferred}（回退目录也不可用：${fallbackDir}）`);
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function readLockInfo(file) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!data || typeof data !== 'object') return null;
+    return { pid: Number(data.pid), url: typeof data.url === 'string' ? data.url : '' };
+  } catch {
+    return null;
+  }
+}
+
+// 同一数据目录只允许一个实例：锁文件记录当前进程和界面地址，重复启动时返回已有实例的地址
+function acquireInstanceLock(lockFile, { pid = process.pid, url = '' } = {}) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(lockFile, JSON.stringify({ pid, url }), { encoding: 'utf8', flag: 'wx' });
+      return {
+        acquired: true,
+        release: () => {
+          try {
+            const current = readLockInfo(lockFile);
+            if (current && current.pid === pid) fs.unlinkSync(lockFile);
+          } catch {
+            // 清理失败不影响退出
+          }
+        },
+      };
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      const info = readLockInfo(lockFile);
+      if (info && info.pid !== pid && isProcessAlive(info.pid)) return { acquired: false, existing: info };
+      // 上次异常退出残留的锁（或文件损坏），删掉后重试一次
+      try {
+        fs.unlinkSync(lockFile);
+      } catch {
+        // 另一个实例刚好删掉/重建了锁，交给下一轮判断
+      }
+    }
+  }
+  throw new Error(`无法创建实例锁：${lockFile}`);
+}
+
+function isLocalUiUrl(value) {
+  try {
+    const url = new URL(String(value || ''));
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && /^#t=[\w-]+$/.test(url.hash);
+  } catch {
+    return false;
+  }
 }
 
 function waitUntil(read, timeoutMs, intervalMs = 300) {
@@ -353,11 +414,13 @@ async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
     // 本次导入包单独留一份快照：新一轮开始后状态会被重置，Cockpit 来取旧链接时仍能拿到正确的那一批
     const bundle = readBundle(app);
     if (!bundle) throw new Error('还没有上号成功的账号');
-    app.state.bundles.set(version, { data: bundle, count: total });
+    // 取包地址用每次推送独立的一次性令牌，不把工具的固定访问令牌放进命令行参数
+    const fetchToken = core.randomToken(24);
+    app.state.bundles.set(version, { data: bundle, count: total, token: fetchToken });
     const label = reason === 'auto' ? '本轮结束，自动推送' : '手动推送';
     app.logger(`${label}到 Cockpit Tools：${total} 个账号`);
     const { fetchMs = 20000, confirmMs = 20000 } = app.pushTimeouts;
-    const bundleUrl = `${app.baseUrl}/api/import/bundle?t=${encodeURIComponent(app.apiToken)}&v=${encodeURIComponent(version)}`;
+    const bundleUrl = `${app.baseUrl}/api/import/bundle?t=${encodeURIComponent(fetchToken)}&v=${encodeURIComponent(version)}`;
     push.link = cockpitLib.buildImportDeepLink(bundleUrl);
     // 必须在发深链接之前记下日志偏移，否则快速保存的记录会被当成推送前已有内容
     const savedLogTail = cockpitLib.createSavedLogTail(app.cockpitDataDir);
@@ -697,24 +760,18 @@ function createRequestHandler(app) {
         return res.end();
       }
 
-      // 这一条是 Cockpit 那边的程序来取导入包，带不了请求头，所以令牌放在查询参数里
+      // 这一条是 Cockpit 那边的程序来取导入包，带不了请求头，所以一次性令牌放在查询参数里
       if (req.method === 'GET' && url.pathname === '/api/import/bundle') {
-        if (url.searchParams.get('t') !== app.apiToken) return sendJson(res, 401, { error: 'unauthorized' });
-        const version = url.searchParams.get('v');
-        let data;
-        let count;
-        if (version) {
-          // 按推送时的快照取包：即使新一轮已经开始，旧链接也不会拿到新一轮的令牌
-          const entry = app.state.bundles.get(version);
-          if (!entry) return sendJson(res, 404, { error: '导入包已失效，请重新推送' });
-          data = entry.data;
-          count = entry.count;
-          app.state.fetchedVersions.add(version);
-        } else {
-          data = readBundle(app);
-          if (!data) return sendJson(res, 404, { error: '还没有上号成功的账号' });
-          count = app.state.imported.length;
-        }
+        const version = url.searchParams.get('v') || '';
+        const token = url.searchParams.get('t') || '';
+        // 按推送时的快照取包：即使新一轮已经开始，旧链接也不会拿到新一轮的令牌
+        const entry = version ? app.state.bundles.get(version) : null;
+        if (!entry) return sendJson(res, 404, { error: '导入包已失效，请重新推送' });
+        if (!token || token !== entry.token) return sendJson(res, 401, { error: 'unauthorized' });
+        // 一次性凭证：取走即失效，重复请求同一链接会得到 404
+        app.state.bundles.delete(version);
+        const { data, count } = entry;
+        app.state.fetchedVersions.add(version);
         app.logger(`Cockpit 取走了导入包（${count} 个账号）`);
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache': 'no-store', 'content-length': data.length });
         return res.end(data);
@@ -892,15 +949,34 @@ function main() {
   }
   const app = createApp({ toolDir: resolved.dir });
   const port = Number(process.env.COCKPIT_LOADER_UI_PORT || 0);
+  const lockFile = path.join(resolved.dir, '.cockpit-loader.lock');
   startServer(app, { port })
-    .then(({ url }) => {
+    .then(async (ui) => {
+      let lock;
+      try {
+        lock = acquireInstanceLock(lockFile, { url: ui.url });
+      } catch (err) {
+        await ui.close();
+        throw err;
+      }
+      if (!lock.acquired) {
+        await ui.close();
+        const existingUrl = lock.existing && isLocalUiUrl(lock.existing.url) ? lock.existing.url : '';
+        console.log('');
+        console.log('  Cockpit Tools 上号器 已经在运行。');
+        if (existingUrl) console.log(`  界面地址：${existingUrl}`);
+        console.log('');
+        if (existingUrl && !process.argv.includes('--no-open')) openExternal(existingUrl);
+        return;
+      }
+      process.once('exit', lock.release);
       console.log('');
       console.log('  Cockpit Tools 上号器 已启动');
-      console.log(`  界面地址：${url}`);
+      console.log(`  界面地址：${ui.url}`);
       console.log(`  数据目录：${resolved.dir}${resolved.notice ? `（${resolved.notice}）` : ''}`);
       console.log('  请保持这个窗口开着；关闭窗口即退出工具。');
       console.log('');
-      if (!process.argv.includes('--no-open')) openExternal(url);
+      if (!process.argv.includes('--no-open')) openExternal(ui.url);
       void app.refreshCockpitAccounts();
       void browserLib.cleanupStaleProfiles().catch(() => {});
     })
@@ -921,6 +997,7 @@ module.exports = {
   setClipboard,
   openExternal,
   resolveDataDir,
+  acquireInstanceLock,
 };
 
 if (require.main === module) main();

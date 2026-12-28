@@ -268,49 +268,79 @@
     cockpit.className = 'badge' + (state.cockpitExe ? '' : 'warn');
   }
 
+  var lastQueueSignature = null;
+  var countdownNodes = {};
+
+  // 队列表格只在内容变化时重建；动态码倒计时只更新对应的文字节点，不重建整张表
+  function queueSignature(accounts) {
+    return accounts.map(function (a) {
+      return [
+        a.id,
+        a.email,
+        a.inCockpit ? 1 : 0,
+        a.status,
+        a.error || '',
+        a.note || '',
+        a.secretWarning || '',
+        a.totp ? a.totp.code : '',
+      ].join('\u0000');
+    }).join('\u0001');
+  }
+
   function renderQueue() {
     var accounts = state.accounts;
-    $('#queue-empty').hidden = accounts.length > 0;
-    $('#queue-table').hidden = accounts.length === 0;
-    var counts = {};
-    accounts.forEach(function (a) { counts[a.status] = (counts[a.status] || 0) + 1; });
-    $('#queue-count').textContent = accounts.length
-      ? '（共 ' + accounts.length + ' 个，成功 ' + (counts.success || 0) + '，失败 ' + ((counts.failed || 0) + (counts.mismatch || 0) + (counts.unverified || 0)) + '，待上号 ' + (counts.pending || 0) + '）'
-      : '';
+    var signature = queueSignature(accounts);
+    if (signature !== lastQueueSignature) {
+      lastQueueSignature = signature;
+      $('#queue-empty').hidden = accounts.length > 0;
+      $('#queue-table').hidden = accounts.length === 0;
+      var counts = {};
+      accounts.forEach(function (a) { counts[a.status] = (counts[a.status] || 0) + 1; });
+      $('#queue-count').textContent = accounts.length
+        ? '（共 ' + accounts.length + ' 个，成功 ' + (counts.success || 0) + '，失败 ' + ((counts.failed || 0) + (counts.mismatch || 0) + (counts.unverified || 0)) + '，待上号 ' + (counts.pending || 0) + '）'
+        : '';
 
-    var tbody = $('#queue-table tbody');
-    tbody.textContent = '';
-    accounts.forEach(function (a, index) {
-      var tr = document.createElement('tr');
+      var tbody = $('#queue-table tbody');
+      tbody.textContent = '';
+      countdownNodes = {};
+      accounts.forEach(function (a, index) {
+        var tr = document.createElement('tr');
 
-      var tdNo = el('td', '', String(index + 1));
-      var tdEmail = el('td', 'mono', a.email);
-      if (a.inCockpit) { tdEmail.appendChild(document.createElement('br')); tdEmail.appendChild(badge('已在 Cockpit 中', 'info')); }
+        var tdNo = el('td', '', String(index + 1));
+        var tdEmail = el('td', 'mono', a.email);
+        if (a.inCockpit) { tdEmail.appendChild(document.createElement('br')); tdEmail.appendChild(badge('已在 Cockpit 中', 'info')); }
 
-      var tdTotp = el('td');
-      if (a.totp) {
-        tdTotp.appendChild(el('span', 'code small', formatCode(a.totp.code)));
-        tdTotp.appendChild(el('span', 'countdown', a.totp.secondsLeft + 's'));
-      } else {
-        tdTotp.appendChild(el('span', a.secretWarning ? 'err' : 'empty', a.secretWarning || '无 2FA'));
-      }
+        var tdTotp = el('td');
+        if (a.totp) {
+          tdTotp.appendChild(el('span', 'code small', formatCode(a.totp.code)));
+          var countdown = el('span', 'countdown', a.totp.secondsLeft + 's');
+          countdownNodes[a.id] = countdown;
+          tdTotp.appendChild(countdown);
+        } else {
+          tdTotp.appendChild(el('span', a.secretWarning ? 'err' : 'empty', a.secretWarning || '无 2FA'));
+        }
 
-      var tdStatus = el('td');
-      var info = STATUS[a.status] || [a.status, ''];
-      tdStatus.appendChild(badge(info[0], info[1]));
+        var tdStatus = el('td');
+        var info = STATUS[a.status] || [a.status, ''];
+        tdStatus.appendChild(badge(info[0], info[1]));
 
-      var tdNote = el('td', a.error ? 'err' : '', a.error || a.note || '');
-      var tdOps = el('td');
-      if (a.status !== 'pending' && a.status !== 'in_progress') {
-        tdOps.appendChild(actionButton('重试', 'small', function () { return api('/api/account', { action: 'retry', id: a.id }); }));
-      }
-      if (a.status !== 'in_progress') {
-        tdOps.appendChild(actionButton('删除', 'small danger', function () { return api('/api/account', { action: 'remove', id: a.id }); }));
-      }
+        var tdNote = el('td', a.error ? 'err' : '', a.error || a.note || '');
+        var tdOps = el('td');
+        if (a.status !== 'pending' && a.status !== 'in_progress') {
+          tdOps.appendChild(actionButton('重试', 'small', function () { return api('/api/account', { action: 'retry', id: a.id }); }));
+        }
+        if (a.status !== 'in_progress') {
+          tdOps.appendChild(actionButton('删除', 'small danger', function () { return api('/api/account', { action: 'remove', id: a.id }); }));
+        }
 
-      tr.append(tdNo, tdEmail, tdTotp, tdStatus, tdNote, tdOps);
-      tbody.appendChild(tr);
-    });
+        tr.append(tdNo, tdEmail, tdTotp, tdStatus, tdNote, tdOps);
+        tbody.appendChild(tr);
+      });
+    } else {
+      accounts.forEach(function (a) {
+        if (a.totp && countdownNodes[a.id]) countdownNodes[a.id].textContent = a.totp.secondsLeft + 's';
+      });
+    }
 
     var running = state.running;
     $('#btn-start').disabled = running || !accounts.some(function (a) { return a.status === 'pending'; });
@@ -379,8 +409,72 @@
     $('#btn-open-cockpit').disabled = !state.cockpitExe;
   }
 
+  var LOG_LIMIT = 500;
+  var logKeys = [];
+  var logLines = [];
+
+  function logKeyOf(entry) { return entry.t + '\u0000' + entry.message; }
+  function formatLogLine(entry) { return formatTime(entry.t) + '  ' + entry.message; }
+
+  // 服务端只返回最近 150 条日志；找出上次已显示部分和新窗口的重叠，只追加新增的行
+  function logOverlap(oldKeys, newKeys) {
+    var max = Math.min(oldKeys.length, newKeys.length);
+    for (var k = max; k > 0; k -= 1) {
+      var offset = oldKeys.length - k;
+      var matched = true;
+      for (var i = 0; i < k; i += 1) {
+        if (oldKeys[offset + i] !== newKeys[i]) { matched = false; break; }
+      }
+      if (matched) return k;
+    }
+    return 0;
+  }
+
   function renderLog() {
-    $('#log').textContent = state.log.map(function (entry) { return formatTime(entry.t) + '  ' + entry.message; }).join('\n');
+    var logEl = $('#log');
+    var entries = state.log || [];
+    var nextKeys = entries.map(logKeyOf);
+    var atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 24;
+    var prevScrollTop = logEl.scrollTop;
+
+    if (!nextKeys.length) {
+      if (logKeys.length) {
+        logKeys = [];
+        logLines = [];
+        logEl.textContent = '';
+      }
+      return;
+    }
+
+    var overlap = logKeys.length ? logOverlap(logKeys, nextKeys) : 0;
+    if (logKeys.length && overlap === 0) {
+      // 两次轮询之间日志换了太多条，直接按服务端最新窗口重排，避免重复或丢失
+      logKeys = nextKeys.slice();
+      logLines = entries.map(formatLogLine);
+      logEl.textContent = logLines.join('\n');
+      if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+      else logEl.scrollTop = Math.min(prevScrollTop, logEl.scrollHeight);
+      return;
+    }
+
+    var added = entries.slice(overlap);
+    if (!added.length) return;
+    var addedLines = added.map(formatLogLine);
+    for (var i = 0; i < added.length; i += 1) {
+      logKeys.push(nextKeys[overlap + i]);
+      logLines.push(addedLines[i]);
+    }
+    var text = addedLines.join('\n');
+    if (logEl.firstChild) logEl.appendChild(document.createTextNode('\n' + text));
+    else logEl.textContent = text;
+
+    if (logLines.length > LOG_LIMIT) {
+      logLines = logLines.slice(logLines.length - LOG_LIMIT);
+      logKeys = logKeys.slice(logKeys.length - LOG_LIMIT);
+      logEl.textContent = logLines.join('\n');
+      if (!atBottom) logEl.scrollTop = Math.min(prevScrollTop, logEl.scrollHeight);
+    }
+    if (atBottom) logEl.scrollTop = logEl.scrollHeight;
   }
 
   function render() {
@@ -392,16 +486,29 @@
     renderLog();
   }
 
+  var pollFailures = 0;
+  var lastPollError = '';
+
   function tick() {
-    api('/api/state').then(function (next) { state = next; render(); })
-      .catch(function (err) {
-        if (/unauthorized/i.test(err.message)) {
-          toast('地址不完整：请用黑色窗口里显示的完整网址（带 #t=... 的那一串）打开本页面', true);
-          return false;
-        }
-        toast('连不上上号器服务：' + err.message, true);
-      })
-      .then(function (stopped) { if (stopped !== false) setTimeout(tick, 800); });
+    api('/api/state').then(function (next) {
+      pollFailures = 0;
+      lastPollError = '';
+      state = next;
+      render();
+      setTimeout(tick, 800);
+    }).catch(function (err) {
+      if (/unauthorized/i.test(err.message)) {
+        toast('地址不完整：请用黑色窗口里显示的完整网址（带 #t=... 的那一串）打开本页面', true);
+        return;
+      }
+      var message = '连不上上号器服务：' + err.message;
+      pollFailures += 1;
+      // 连续失败时只在第一次或错误信息变化时提示，并指数退避重试
+      if (pollFailures === 1 || message !== lastPollError) toast(message, true);
+      lastPollError = message;
+      var delay = Math.min(30000, 800 * Math.pow(2, pollFailures - 1));
+      setTimeout(tick, delay);
+    });
   }
 
   // ---------- 事件 ----------

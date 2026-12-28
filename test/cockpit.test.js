@@ -173,7 +173,7 @@ test('日志核对：只数 since 之后的保存记录，跨午夜也能数到�
   }
 });
 
-test('一轮结束后自动推送：Cockpit 取走导入包并保存后显示已导入；取包接口只认带对令牌的请求', { timeout: 60000 }, async () => {
+test('一轮结束后自动推送：Cockpit 取走导入包并保存后显示已导入；取包链接是一次性凭证', { timeout: 60000 }, async () => {
   const mock = await startMockLogin();
   const fake = makeFakeCockpit();
   const harness = await startApp(mock, fake);
@@ -194,12 +194,17 @@ test('一轮结束后自动推送：Cockpit 取走导入包并保存后显示已
     assert.equal(fake.bundles[0][0].auth_mode, 'chatgpt');
     assert.ok(fake.bundles[0][0].tokens.refresh_token);
 
-    assert.equal((await fetch(`http://127.0.0.1:${harness.port}/api/import/bundle`)).status, 401);
-    assert.equal((await fetch(`http://127.0.0.1:${harness.port}/api/import/bundle?t=nope`)).status, 401);
-    assert.equal((await fetch(`http://127.0.0.1:${harness.port}/api/import/bundle?t=${harness.app.apiToken}`)).status, 200);
-    // 推送状态里不暴露深链接（里面有本工具的访问令牌）
+    const bundleUrl = new URL(new URL(fake.links[0]).searchParams.get('import_url'));
+    assert.equal(bundleUrl.origin, `http://127.0.0.1:${harness.port}`);
+    assert.equal(bundleUrl.pathname, '/api/import/bundle');
+    assert.ok(bundleUrl.searchParams.get('v'));
+    assert.notEqual(bundleUrl.searchParams.get('t'), harness.app.apiToken);
+    assert.equal((await fetch(bundleUrl)).status, 404, '取走后的取包链接应失效');
+    assert.equal((await fetch(`http://127.0.0.1:${harness.port}/api/import/bundle?t=${harness.app.apiToken}`)).status, 404);
+    // 推送状态里不暴露深链接和取包令牌
     assert.equal(JSON.stringify(done).includes('cockpit-tools://'), false);
     assert.equal(JSON.stringify(done).includes(harness.app.apiToken), false);
+    assert.equal(JSON.stringify(done).includes(bundleUrl.searchParams.get('t')), false);
   } finally {
     await harness.close();
     await mock.close();

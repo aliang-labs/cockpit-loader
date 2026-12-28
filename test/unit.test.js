@@ -8,6 +8,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const core = require('../lib/core');
 const { httpRequest, parseProxy, maskProxy } = require('../lib/httpclient');
@@ -16,7 +17,7 @@ const cockpitLib = require('../lib/cockpit');
 const { startCallbackServer } = require('../lib/callback');
 const { Runner } = require('../lib/runner');
 const browserLib = require('../lib/browser');
-const { createApp, startServer, resolveDataDir, DEFAULT_SETTINGS } = require('../server');
+const { createApp, startServer, pushToCockpit, resolveDataDir, acquireInstanceLock, DEFAULT_SETTINGS } = require('../server');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -610,7 +611,7 @@ test('系统代理检测优先读环境变量', () => {
 // 回调服务
 // ---------------------------------------------------------------------------
 
-test('回调服务校验 state，端口被占用时自动换端口', async () => {
+test('回调服务校验 state，端口被占用时自动换端口，并尽量同时监听 IPv6 回环', async () => {
   const blocker = http.createServer();
   await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
   const busyPort = blocker.address().port;
@@ -634,6 +635,18 @@ test('回调服务校验 state，端口被占用时自动换端口', async () =>
     assert.match(await right.text(), /授权成功/);
 
     assert.equal((await fetch(`http://localhost:${callback.port}/elsewhere`)).status, 404);
+
+    const ipv6Available = await new Promise((resolve) => {
+      const probe = net.createServer();
+      probe.once('error', () => resolve(false));
+      probe.listen(0, '::1', () => probe.close(() => resolve(true)));
+    });
+    if (ipv6Available) {
+      const viaV6 = await fetch(`http://[::1]:${callback.port}/auth/callback?code=c2&state=wrong`);
+      assert.equal(viaV6.status, 200);
+      assert.match(await viaV6.text(), /授权未完成/);
+    }
+
     assert.deepEqual(results, [
       { ok: false, error: '授权被拒绝：access_denied（user cancelled）' },
       { ok: true, code: 'c1' },
@@ -1206,4 +1219,114 @@ test('设置参数校验：非法值拒绝且不改动设置，损坏的配置�
   } finally {
     fs.rmSync(toolDir, { recursive: true, force: true });
   }
+});
+
+test('推送取包地址使用一次性令牌：取走后失效，固定访问令牌不能取包', async () => {
+  const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-bundle-token-'));
+  let ui = null;
+  let pushPromise = null;
+  try {
+    const app = createApp({
+      toolDir,
+      skipSettingsFile: true,
+      skipCockpitLookup: true,
+      cockpitDataDir: path.join(toolDir, 'cockpit'),
+      settings: { browserMode: 'manual', autofill: false, proxyMode: 'none', callbackPort: 0 },
+      pushTimeouts: { fetchMs: 3000, confirmMs: 150 },
+    });
+    const runDir = path.join(toolDir, 'output', 'run-test');
+    fs.mkdirSync(runDir, { recursive: true });
+    const bundleContent = JSON.stringify([{ auth_mode: 'chatgpt', tokens: { account_id: 'acct-test' } }]);
+    fs.writeFileSync(path.join(runDir, 'cockpit-import-all.json'), bundleContent);
+    app.state.runDir = runDir;
+    app.state.imported = [{ auth_mode: 'chatgpt', tokens: { account_id: 'acct-test' } }];
+    ui = await startServer(app, { port: 0 });
+
+    let importUrl = '';
+    pushPromise = pushToCockpit(app, {
+      reason: 'manual',
+      send: async ({ link }) => {
+        importUrl = new URL(link).searchParams.get('import_url');
+      },
+    });
+    await waitFor(() => Boolean(importUrl));
+    const url = new URL(importUrl);
+    assert.equal(url.origin, `http://127.0.0.1:${ui.port}`);
+    assert.equal(url.pathname, '/api/import/bundle');
+    assert.ok(url.searchParams.get('v'));
+    assert.ok(url.searchParams.get('t'));
+    assert.notEqual(url.searchParams.get('t'), app.apiToken);
+    assert.equal(importUrl.includes(app.apiToken), false);
+
+    // 错误令牌和固定访问令牌都取不到，也不会消耗掉导入包
+    const wrongToken = new URL(importUrl);
+    wrongToken.searchParams.set('t', 'not-the-token');
+    assert.equal((await fetch(wrongToken)).status, 401);
+    const fixedToken = new URL(importUrl);
+    fixedToken.searchParams.set('t', app.apiToken);
+    assert.equal((await fetch(fixedToken)).status, 401);
+
+    const first = await fetch(importUrl);
+    assert.equal(first.status, 200);
+    assert.equal(await first.text(), bundleContent);
+    assert.equal((await fetch(importUrl)).status, 404, '取走后的链接应失效');
+
+    const result = await pushPromise;
+    assert.equal(result.status, 'fetched');
+  } finally {
+    if (pushPromise) await pushPromise.catch(() => {});
+    if (ui) await ui.close();
+    fs.rmSync(toolDir, { recursive: true, force: true });
+  }
+});
+
+test('单实例锁：已有实例运行时返回其地址，过期或损坏的锁会被接管', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-lock-'));
+  try {
+    const lockFile = path.join(root, '.cockpit-loader.lock');
+    const uiUrl = 'http://127.0.0.1:45678/#t=abc_-XYZ';
+    const first = acquireInstanceLock(lockFile, { pid: process.ppid, url: uiUrl });
+    assert.equal(first.acquired, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(lockFile, 'utf8')), { pid: process.ppid, url: uiUrl });
+
+    const blocked = acquireInstanceLock(lockFile, { pid: process.pid, url: 'http://127.0.0.1:1/#t=other' });
+    assert.equal(blocked.acquired, false);
+    assert.equal(blocked.existing.pid, process.ppid);
+    assert.equal(blocked.existing.url, uiUrl);
+    assert.deepEqual(JSON.parse(fs.readFileSync(lockFile, 'utf8')), { pid: process.ppid, url: uiUrl });
+
+    first.release();
+    assert.equal(fs.existsSync(lockFile), false);
+
+    // 残留的死进程锁会被清理后重新获取
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: -1, url: 'http://127.0.0.1:1/#t=old' }));
+    const second = acquireInstanceLock(lockFile, { pid: process.pid, url: 'http://127.0.0.1:2/#t=new' });
+    assert.equal(second.acquired, true);
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).url, 'http://127.0.0.1:2/#t=new');
+    second.release();
+    assert.equal(fs.existsSync(lockFile), false);
+
+    // 损坏的锁文件也按残留处理
+    fs.writeFileSync(lockFile, 'not-json');
+    const third = acquireInstanceLock(lockFile, { pid: process.pid, url: 'http://127.0.0.1:3/#t=three' });
+    assert.equal(third.acquired, true);
+    third.release();
+    assert.equal(fs.existsSync(lockFile), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('package.json 的 bin 入口带 shebang，前端脚本语法正确', () => {
+  const root = path.join(__dirname, '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const binPath = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin && pkg.bin['cockpit-loader'];
+  assert.ok(binPath, '应声明 bin 入口');
+  const firstLine = fs.readFileSync(path.join(root, binPath), 'utf8').split(/\r?\n/)[0];
+  assert.equal(firstLine, '#!/usr/bin/env node');
+
+  const html = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
+  const match = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match, '应包含前端脚本');
+  assert.doesNotThrow(() => new vm.Script(match[1]));
 });
