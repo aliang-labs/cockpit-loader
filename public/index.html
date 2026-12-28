@@ -223,6 +223,7 @@
     in_progress: ['进行中', 'info'],
     success: ['成功', 'ok'],
     mismatch: ['账号不符', 'warn'],
+    unverified: ['无法核对', 'warn'],
     failed: ['失败', 'bad'],
     cancelled: ['已取消', ''],
     skipped: ['已跳过', ''],
@@ -273,7 +274,7 @@
     var counts = {};
     accounts.forEach(function (a) { counts[a.status] = (counts[a.status] || 0) + 1; });
     $('#queue-count').textContent = accounts.length
-      ? '（共 ' + accounts.length + ' 个，成功 ' + (counts.success || 0) + '，失败 ' + ((counts.failed || 0) + (counts.mismatch || 0)) + '，待上号 ' + (counts.pending || 0) + '）'
+      ? '（共 ' + accounts.length + ' 个，成功 ' + (counts.success || 0) + '，失败 ' + ((counts.failed || 0) + (counts.mismatch || 0) + (counts.unverified || 0)) + '，待上号 ' + (counts.pending || 0) + '）'
       : '';
 
     var tbody = $('#queue-table tbody');
@@ -417,7 +418,7 @@
       var parts = ['识别 ' + data.recognized + ' 个，新加入 ' + data.added + ' 个'];
       if (data.errors.length) {
         parts.push('，' + data.errors.length + ' 行无法识别：');
-        parts.push(data.errors.map(function (e) { return '第 ' + e.line + ' 行（' + e.text + '）：' + e.error; }).join('；'));
+        parts.push(data.errors.map(function (e) { return '第 ' + e.line + ' 行' + (e.text ? '（' + e.text + '）' : '') + '：' + e.error; }).join('；'));
         result.className = 'err';
       } else {
         result.className = 'hint';

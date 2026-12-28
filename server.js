@@ -79,6 +79,14 @@ function timestampForDir(now = new Date()) {
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 }
 
+// 每轮上号一个独立目录；同一秒内开启下一轮时加后缀，避免覆盖上一轮的文件
+function makeRunDir(toolDir) {
+  const base = path.join(toolDir, 'output', timestampForDir());
+  let dir = base;
+  for (let index = 2; fs.existsSync(dir); index += 1) dir = `${base}-${String(index).padStart(2, '0')}`;
+  return dir;
+}
+
 function findCockpitExecutable() {
   const env = process.env;
   const candidates = [
@@ -253,10 +261,12 @@ function readBundle(app) {
 // 把这一轮上号成功的账号推进 Cockpit Tools：发深链接 → 等 Cockpit 来取导入包 → 从它的日志核对保存条数
 async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
   const total = app.state.imported.length;
+  const at = Date.now();
+  const version = `${at}-${++app.state.pushSeq}`;
   const push = {
     status: 'sending',
     reason,
-    at: Date.now(),
+    at,
     total,
     saved: 0,
     message: '',
@@ -264,16 +274,21 @@ async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
     link: '',
   };
   app.state.push = push;
-  const label = reason === 'auto' ? '本轮结束，自动推送' : '手动推送';
-  app.logger(`${label}到 Cockpit Tools：${total} 个账号`);
-  const { fetchMs = 20000, confirmMs = 20000 } = app.pushTimeouts;
+  app.state.pushing += 1;
   try {
-    const bundleUrl = `${app.baseUrl}/api/import/bundle?t=${encodeURIComponent(app.apiToken)}&v=${push.at}`;
+    // 本次导入包单独留一份快照：新一轮开始后状态会被重置，Cockpit 来取旧链接时仍能拿到正确的那一批
+    const bundle = readBundle(app);
+    if (!bundle) throw new Error('还没有上号成功的账号');
+    app.state.bundles.set(version, { data: bundle, count: total });
+    const label = reason === 'auto' ? '本轮结束，自动推送' : '手动推送';
+    app.logger(`${label}到 Cockpit Tools：${total} 个账号`);
+    const { fetchMs = 20000, confirmMs = 20000 } = app.pushTimeouts;
+    const bundleUrl = `${app.baseUrl}/api/import/bundle?t=${encodeURIComponent(app.apiToken)}&v=${encodeURIComponent(version)}`;
     push.link = cockpitLib.buildImportDeepLink(bundleUrl);
     // 测试里可以换成一个假的“发送”函数
     if (send) await send({ link: push.link });
     else await cockpitLib.sendImportDeepLink({ cockpitExe: app.cockpitExe, link: push.link });
-    const fetched = await waitUntil(() => Boolean(app.state.pushFetched && app.state.pushFetched.version === String(push.at)), fetchMs);
+    const fetched = await waitUntil(() => app.state.fetchedVersions.has(version), fetchMs);
     if (!fetched) {
       push.status = 'sent';
       push.message = 'Cockpit 没有来取导入包。确认 Cockpit Tools 已打开后点“立即推送”重试，或者用“复制导入 JSON”手动导入。';
@@ -300,6 +315,10 @@ async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
     push.status = 'error';
     push.message = `推送失败：${err.message || String(err)}`;
     app.logger(push.message);
+  } finally {
+    app.state.bundles.delete(version);
+    app.state.fetchedVersions.delete(version);
+    app.state.pushing = Math.max(0, app.state.pushing - 1);
   }
   // 导入后账号库变了，顺手刷新“已在库中”标记
   void app.refreshCockpitAccounts();
@@ -331,7 +350,20 @@ function createApp(options = {}) {
     cockpitSend: options.cockpitSend || null,
     baseUrl: 'http://127.0.0.1',
     detectedProxy: null,
-    state: { runDir: null, imported: [], importKeys: new Map(), seq: 0, connectionCheck: null, cockpitAccounts: null, push: null, pushFetched: null, pushing: false },
+    state: {
+      runDir: null,
+      imported: [],
+      importKeys: new Map(),
+      seq: 0,
+      pushSeq: 0,
+      bundles: new Map(),
+      fetchedVersions: new Set(),
+      connectionCheck: null,
+      cockpitAccounts: null,
+      push: null,
+      pushing: 0,
+      autoPushPending: false,
+    },
   };
   app.logger = logger;
   // 记住的浏览器已被卸载时，退回到第一个能找到的
@@ -356,19 +388,21 @@ function createApp(options = {}) {
   };
 
   const writeResult = ({ account, tokens, summary }) => {
-    if (!app.state.runDir) app.state.runDir = path.join(toolDir, 'output', timestampForDir());
+    if (!app.state.runDir) app.state.runDir = makeRunDir(toolDir);
     fs.mkdirSync(app.state.runDir, { recursive: true });
     const authFile = core.buildAuthFile(tokens, summary);
     const expected = account.email.toLowerCase();
     const actual = (summary.email || '').toLowerCase();
     const mismatch = Boolean(actual && actual !== expected);
+    const unverified = !actual;
     app.state.seq += 1;
-    const fileName = `${String(app.state.seq).padStart(2, '0')}_${core.safeFileName(account.email)}${mismatch ? '.账号不符' : ''}.json`;
+    const suffix = mismatch ? '.账号不符' : unverified ? '.无法核对' : '';
+    const fileName = `${String(app.state.seq).padStart(2, '0')}_${core.safeFileName(account.email)}${suffix}.json`;
     const filePath = path.join(app.state.runDir, fileName);
     fs.writeFileSync(filePath, JSON.stringify(authFile, null, 2) + '\n', 'utf8');
     let combinedFile = null;
-    if (!mismatch) {
-      // 同一个账号重新登录后，汇总文件里只留最新的一份令牌，免得把旧令牌又推回 Cockpit
+    if (!mismatch && !unverified) {
+      // 同一轮里同一个账号重新登录后，汇总文件里只留最新的一份令牌，免得把旧令牌又推回 Cockpit
       const key = String(summary.accountId || account.email).toLowerCase();
       const previous = app.state.importKeys.get(key);
       if (previous === undefined) {
@@ -382,6 +416,7 @@ function createApp(options = {}) {
     }
     return {
       mismatch,
+      unverified,
       authorizedEmail: summary.email || '（令牌里没有邮箱信息）',
       planType: summary.planType,
       file: filePath,
@@ -421,16 +456,37 @@ function createApp(options = {}) {
     runner.refreshCockpitFlags();
   };
 
-  // 一轮结束后自动把成功的账号推进 Cockpit；这一批已经推过、或者正在推，就不重复
-  runner.on('finished', () => {
+  const resetBatch = () => {
+    app.state.runDir = null;
+    app.state.imported = [];
+    app.state.importKeys = new Map();
+    app.state.seq = 0;
+    app.state.push = null;
+    app.state.autoPushPending = false;
+  };
+
+  const maybeAutoPush = () => {
+    if (!app.state.autoPushPending) return;
     // 找不到 Cockpit、也没有注入发送函数（测试）时什么都不做，只能走手动复制
-    if (!app.cockpitExe && !app.cockpitSend) return;
-    if (!app.state.imported.length || app.state.pushing) return;
+    if (!app.cockpitExe && !app.cockpitSend) {
+      app.state.autoPushPending = false;
+      return;
+    }
+    if (app.state.pushing) return; // 当前推送结束后会再调用一次
+    app.state.autoPushPending = false;
+    if (!app.state.imported.length) return;
     if (app.state.push && app.state.push.hash === bundleHash(app)) return;
-    app.state.pushing = true;
-    pushToCockpit(app, { reason: 'auto', send: app.cockpitSend }).finally(() => {
-      app.state.pushing = false;
-    });
+    pushToCockpit(app, { reason: 'auto', send: app.cockpitSend }).then(maybeAutoPush, maybeAutoPush);
+  };
+  app.maybeAutoPush = maybeAutoPush;
+
+  // 每开始新的一轮上号，重置本轮的输出目录、汇总和推送状态，避免把上一轮的旧令牌再推一次
+  runner.on('started', resetBatch);
+
+  // 一轮结束后自动把本轮成功的账号推进 Cockpit；这一批已经推过、或者正在推，就不重复
+  runner.on('finished', () => {
+    app.state.autoPushPending = true;
+    maybeAutoPush();
   });
   return app;
 }
@@ -507,10 +563,22 @@ function createRequestHandler(app) {
       // 这一条是 Cockpit 那边的程序来取导入包，带不了请求头，所以令牌放在查询参数里
       if (req.method === 'GET' && url.pathname === '/api/import/bundle') {
         if (url.searchParams.get('t') !== app.apiToken) return sendJson(res, 401, { error: 'unauthorized' });
-        const data = readBundle(app);
-        if (!data) return sendJson(res, 404, { error: '还没有上号成功的账号' });
-        app.state.pushFetched = { at: Date.now(), version: url.searchParams.get('v') };
-        app.logger(`Cockpit 取走了导入包（${app.state.imported.length} 个账号）`);
+        const version = url.searchParams.get('v');
+        let data;
+        let count;
+        if (version) {
+          // 按推送时的快照取包：即使新一轮已经开始，旧链接也不会拿到新一轮的令牌
+          const entry = app.state.bundles.get(version);
+          if (!entry) return sendJson(res, 404, { error: '导入包已失效，请重新推送' });
+          data = entry.data;
+          count = entry.count;
+          app.state.fetchedVersions.add(version);
+        } else {
+          data = readBundle(app);
+          if (!data) return sendJson(res, 404, { error: '还没有上号成功的账号' });
+          count = app.state.imported.length;
+        }
+        app.logger(`Cockpit 取走了导入包（${count} 个账号）`);
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache': 'no-store', 'content-length': data.length });
         return res.end(data);
       }
@@ -577,10 +645,7 @@ function createRequestHandler(app) {
             if (body.force !== true && last && last.hash === bundleHash(app) && last.status !== 'sent' && last.status !== 'error') {
               return sendJson(res, 200, { ok: true, alreadyPushed: true, push: publicPush(app) });
             }
-            app.state.pushing = true;
-            pushToCockpit(app, { reason: 'manual', send: app.cockpitSend }).finally(() => {
-              app.state.pushing = false;
-            });
+            pushToCockpit(app, { reason: 'manual', send: app.cockpitSend }).then(app.maybeAutoPush, app.maybeAutoPush);
             return sendJson(res, 200, { ok: true, push: publicPush(app) });
           }
           case '/api/settings': {

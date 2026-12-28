@@ -9,6 +9,9 @@ const crypto = require('node:crypto');
 const ACCOUNTS = {
   'alice@example.com': { password: 'pw-alice-123!', secret: 'JBSWY3DPEHPK3PXP', tokenEmail: 'alice@example.com', plan: 'plus', accountId: 'acct-alice', userId: 'user-alice' },
   'bob@example.com': { password: 'pw-bob-456', secret: 'KRSXG5CTMVRXEZLU', tokenEmail: 'carol@example.com', plan: 'pro', accountId: 'acct-carol', userId: 'user-carol' },
+  'dave@example.com': { password: 'pw-dave-789', secret: 'MFRGGZDFMZTWQ2LK', tokenEmail: 'dave@example.com', plan: 'plus', accountId: 'acct-dave', userId: 'user-dave' },
+  // 令牌里故意不带 email，用来测“无法核对”
+  'erin@example.com': { password: 'pw-erin-000', secret: 'GEZDGNBVGY3TQOJQ', tokenEmail: 'erin@example.com', plan: 'plus', accountId: 'acct-erin', userId: 'user-erin', omitEmail: true },
 };
 
 // 独立写的 TOTP，只用来校验工具算出来的动态码
@@ -43,8 +46,10 @@ function b64url(value) {
 function makeTokens(issued) {
   const now = Math.floor(Date.now() / 1000);
   const auth = { chatgpt_user_id: issued.userId, chatgpt_plan_type: issued.plan, chatgpt_account_id: issued.accountId };
+  const idClaims = { sub: issued.userId, 'https://api.openai.com/auth': auth, exp: now + 3600 };
+  if (!issued.omitEmail) idClaims.email = issued.email;
   return {
-    id_token: `${b64url({ alg: 'none', typ: 'JWT' })}.${b64url({ email: issued.email, sub: issued.userId, 'https://api.openai.com/auth': auth, exp: now + 3600 })}.sig`,
+    id_token: `${b64url({ alg: 'none', typ: 'JWT' })}.${b64url(idClaims)}.sig`,
     access_token: `${b64url({ alg: 'none', typ: 'JWT' })}.${b64url({ 'https://api.openai.com/auth': auth, exp: now + 3600 })}.sig`,
     refresh_token: `rt-${crypto.randomBytes(12).toString('hex')}`,
   };

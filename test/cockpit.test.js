@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const cockpitLib = require('../lib/cockpit');
-const { startMockLogin } = require('./mock-login');
+const { startMockLogin, ACCOUNTS } = require('./mock-login');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -107,15 +107,19 @@ async function startApp(mock, fake) {
 }
 
 // 手动模式走完一个账号：粘贴卡密 → 开始 → 提交回调 → 等这一轮结束
-async function loginOne(harness, mock, email) {
-  await harness.call('/api/accounts', { text: `${email}---pw-alice-123!` });
+async function loginAccount(harness, mock, email) {
+  await harness.call('/api/accounts', { text: `${email}---${ACCOUNTS[email].password}` });
   assert.equal((await harness.call('/api/queue', { action: 'start' })).ok, true);
   const active = await pollUntil(() => harness.call('/api/state'), (s) => Boolean(s.currentId), 10000, '进入上号');
   const current = active.accounts.find((a) => a.id === active.currentId);
   const authUrl = new URL(current.authUrl);
   const callback = `${authUrl.searchParams.get('redirect_uri')}?code=${mock.issueCode(email)}&state=${authUrl.searchParams.get('state')}`;
   assert.equal((await harness.call('/api/callback', { url: callback })).ok, true);
-  const done = await pollUntil(() => harness.call('/api/state'), (s) => !s.running, 15000, '上号结束');
+  return pollUntil(() => harness.call('/api/state'), (s) => !s.running, 15000, '上号结束');
+}
+
+async function loginOne(harness, mock, email) {
+  const done = await loginAccount(harness, mock, email);
   assert.equal(done.accounts.find((a) => a.email === email).status, 'success');
   return done;
 }
@@ -196,6 +200,88 @@ test('一轮结束后自动推送：Cockpit 取走导入包并保存后显示已
     // 推送状态里不暴露深链接（里面有本工具的访问令牌）
     assert.equal(JSON.stringify(done).includes('cockpit-tools://'), false);
     assert.equal(JSON.stringify(done).includes(harness.app.apiToken), false);
+  } finally {
+    await harness.close();
+    await mock.close();
+  }
+});
+
+test('令牌里没有邮箱时不按成功处理：单独保存为无法核对，不自动推送', { timeout: 60000 }, async () => {
+  const mock = await startMockLogin();
+  const fake = makeFakeCockpit();
+  const harness = await startApp(mock, fake);
+  try {
+    const done = await loginAccount(harness, mock, 'erin@example.com');
+    const account = done.accounts.find((a) => a.email === 'erin@example.com');
+    assert.equal(account.status, 'unverified');
+    assert.match(account.error, /没有邮箱信息/);
+    assert.equal(done.importedCount, 0);
+    assert.equal(done.push, null);
+    assert.equal(done.pushStale, false);
+    assert.deepEqual(fs.readdirSync(done.runDir).sort(), ['01_erin@example.com.无法核对.json']);
+    const saved = JSON.parse(fs.readFileSync(path.join(done.runDir, '01_erin@example.com.无法核对.json'), 'utf8'));
+    assert.equal(saved.tokens.account_id, 'acct-erin');
+    assert.equal(fs.existsSync(path.join(done.runDir, 'cockpit-import-all.json')), false);
+    await sleep(300);
+    assert.equal(fake.links.length, 0);
+    assert.equal(fake.bundles.length, 0);
+    const again = await harness.call('/api/state');
+    assert.equal(again.push, null);
+    assert.equal(again.importedCount, 0);
+  } finally {
+    await harness.close();
+    await mock.close();
+  }
+});
+
+test('解析失败的卡密行只返回脱敏预览，不回显密码和 2FA 密钥', { timeout: 30000 }, async () => {
+  const mock = await startMockLogin();
+  const fake = makeFakeCockpit();
+  const harness = await startApp(mock, fake);
+  try {
+    const result = await harness.call('/api/accounts', { text: 'bad@invalid----P@ssw0rd!----JBSWY3DPEHPK3PXP' });
+    assert.equal(result.added, 0);
+    assert.equal(result.errors.length, 1);
+    const dump = JSON.stringify(result.errors);
+    assert.equal(dump.includes('P@ssw0rd!'), false);
+    assert.equal(dump.includes('JBSWY3DPEHPK3PXP'), false);
+  } finally {
+    await harness.close();
+    await mock.close();
+  }
+});
+
+test('连续两轮上号：每轮独立输出目录，自动推送只包含本轮账号，不重推上一轮', { timeout: 90000 }, async () => {
+  const mock = await startMockLogin();
+  const fake = makeFakeCockpit();
+  const harness = await startApp(mock, fake);
+  try {
+    await loginOne(harness, mock, 'alice@example.com');
+    const first = await pollUntil(() => harness.call('/api/state'), pushStatus('confirmed'), 10000, '第一轮自动推送');
+    assert.equal(fake.links.length, 1);
+    assert.equal(fake.bundles.length, 1);
+    assert.deepEqual(fake.bundles[0].map((item) => item.tokens.account_id), ['acct-alice']);
+    const firstDir = first.runDir;
+    assert.equal(first.importedCount, 1);
+
+    await loginOne(harness, mock, 'dave@example.com');
+    const second = await pollUntil(
+      () => harness.call('/api/state'),
+      pushStatus('confirmed', (push) => push.at !== first.push.at),
+      10000,
+      '第二轮自动推送',
+    );
+    assert.equal(fake.links.length, 2);
+    assert.equal(fake.bundles.length, 2);
+    assert.deepEqual(fake.bundles[1].map((item) => item.tokens.account_id), ['acct-dave']);
+    assert.equal(second.importedCount, 1);
+    assert.equal(second.push.total, 1);
+    assert.notEqual(second.runDir, firstDir);
+    assert.deepEqual(fs.readdirSync(firstDir).sort(), ['01_alice@example.com.json', 'cockpit-import-all.json']);
+    assert.deepEqual(fs.readdirSync(second.runDir).sort(), ['01_dave@example.com.json', 'cockpit-import-all.json']);
+    const secondBundle = JSON.parse(fs.readFileSync(path.join(second.runDir, 'cockpit-import-all.json'), 'utf8'));
+    assert.deepEqual(secondBundle.map((item) => item.tokens.account_id), ['acct-dave']);
+    assert.equal(JSON.stringify(fake.bundles[1]).includes('acct-alice'), false);
   } finally {
     await harness.close();
     await mock.close();

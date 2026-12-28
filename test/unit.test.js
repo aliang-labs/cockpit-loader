@@ -97,6 +97,27 @@ test('按发货格式解析账号行，兼容常见变体', () => {
   );
 });
 
+test('无法识别的卡密行只在错误提示里带行号和邮箱，不回显密码与 2FA 密钥', () => {
+  const malformed = [
+    'not-an-email---pw-secret-123!---JBSWY3DPEHPK3PXP',
+    'example.7@invalid----pw-secret-456!----KRSXG5CTMVRXEZLU',
+    'dup@example.com---pw-first---2FA：JBSWY3DPEHPK3PXP----dup@example.com---pw-second---2FA：KRSXG5CTMVRXEZLU',
+  ].join('\n');
+  const { errors } = core.parseAccountsText(malformed);
+  assert.deepEqual(
+    errors.map((e) => e.line),
+    [1, 2, 3],
+  );
+  const dump = JSON.stringify(errors);
+  for (const sensitive of ['pw-secret-123!', 'pw-secret-456!', 'pw-first', 'pw-second', 'JBSWY3DPEHPK3PXP', 'KRSXG5CTMVRXEZLU']) {
+    assert.equal(dump.includes(sensitive), false, `错误提示不应包含 ${sensitive}`);
+  }
+  assert.deepEqual(
+    errors.map((e) => e.text),
+    ['', '', 'dup@example.com'],
+  );
+});
+
 test('一行里用 ---- 连着的多个账号能拆开，各种分隔写法都认', () => {
   const shape = (parsed) => parsed.accounts.map((a) => [a.email, a.password, a.secret]);
   const KEY_A = 'JBSWY3DPEHPK3PXP';
@@ -642,8 +663,9 @@ function makeStubDeps(overrides = {}) {
     writeResult: (input) => {
       calls.write.push(input);
       return {
-        mismatch: Boolean(overrides.mismatch),
-        authorizedEmail: overrides.mismatch ? 'other@x.com' : 'a@x.com',
+        mismatch: !overrides.unverified && Boolean(overrides.mismatch),
+        unverified: Boolean(overrides.unverified),
+        authorizedEmail: overrides.unverified ? '（令牌里没有邮箱信息）' : overrides.mismatch ? 'other@x.com' : 'a@x.com',
         planType: 'plus',
         file: 'a.json',
         combinedFile: 'all.json',
@@ -716,6 +738,19 @@ test('授权回来的邮箱和队列不一致时标记“账号不符”', async
   await waitFor(() => !runner.running);
   assert.equal(runner.accounts[0].status, 'mismatch');
   assert.match(runner.accounts[0].error, /other@x\.com/);
+});
+
+test('令牌里没有邮箱时标记“无法核对”，不按成功处理', async () => {
+  const { deps } = makeStubDeps({ unverified: true });
+  const runner = new Runner(deps);
+  runner.addAccounts(parsedAccounts('a@x.com'));
+  await runner.start();
+  await waitFor(() => runner.current);
+  runner.submitCallback(`code=abc&state=${runner.current.state}`);
+  await waitFor(() => !runner.running);
+  assert.equal(runner.accounts[0].status, 'unverified');
+  assert.match(runner.accounts[0].error, /没有邮箱信息/);
+  assert.equal(runner.accounts[0].inCockpit, false);
 });
 
 test('已在 Cockpit 中的账号默认跳过，关掉开关后照常上号', async () => {
