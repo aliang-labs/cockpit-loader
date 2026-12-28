@@ -20,6 +20,10 @@ const { Runner } = require('./lib/runner');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 打包成 exe 后，程序资源在只读快照里（__dirname），设置和输出要写到 exe 旁边
+const assetDir = __dirname;
+const dataDir = process.pkg ? path.dirname(process.execPath) : __dirname;
+
 function waitUntil(read, timeoutMs, intervalMs = 300) {
   const deadline = Date.now() + timeoutMs;
   const poll = () => {
@@ -303,7 +307,7 @@ async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
 }
 
 function createApp(options = {}) {
-  const toolDir = options.toolDir || __dirname;
+  const toolDir = options.toolDir || dataDir;
   const settingsPath = path.join(toolDir, 'settings.json');
   const saved = options.skipSettingsFile ? {} : readJson(settingsPath);
   const settings = { ...DEFAULT_SETTINGS, ...saved, ...(options.settings || {}) };
@@ -481,7 +485,7 @@ function buildState(app) {
 
 function createRequestHandler(app) {
   const { runner, settings } = app;
-  const indexFile = path.join(app.toolDir, 'public', 'index.html');
+  const indexFile = path.join(assetDir, 'public', 'index.html');
 
   return async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');

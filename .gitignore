@@ -1,4 +1,5 @@
 node_modules/
+dist/
 output/
 settings.json
 交接说明.md

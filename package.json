@@ -7,9 +7,20 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test --test-force-exit --test-timeout=120000 test/*.test.js"
+    "test": "node --test --test-force-exit --test-timeout=120000 test/*.test.js",
+    "build": "node scripts/build.mjs"
   },
   "engines": {
     "node": ">=22"
+  },
+  "devDependencies": {
+    "@yao-pkg/pkg": "^6.27.0",
+    "resedit": "^3.1.1"
+  },
+  "bin": "server.js",
+  "pkg": {
+    "assets": [
+      "public/**/*"
+    ]
   }
 }
