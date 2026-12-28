@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cockpit Tools 上号器</title>
+<style>
+  :root {
+    --bg: #f3f5f8; --card: #fff; --text: #1b2129; --muted: #66707d; --line: #e3e7ec;
+    --primary: #2563eb; --primary-hover: #1d4ed8;
+    --ok: #15803d; --ok-bg: #e7f6ec; --bad: #b42318; --bad-bg: #fdecea;
+    --warn: #b45309; --warn-bg: #fef3e2; --info: #1d4ed8; --info-bg: #e8effd;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, "Microsoft YaHei", "PingFang SC", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.6; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 24px; background: #fff; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px 24px 60px; display: grid; gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .between { justify-content: space-between; }
+  button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; cursor: pointer; color: var(--text); }
+  button:hover { background: #f6f8fa; }
+  button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  button.primary:hover { background: var(--primary-hover); }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.small { padding: 3px 10px; font-size: 13px; }
+  textarea { width: 100%; min-height: 110px; font: 13px/1.5 Consolas, "Courier New", monospace; padding: 10px; border: 1px solid var(--line); border-radius: 8px; resize: vertical; }
+  input[type="text"] { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; flex: 1; min-width: 260px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 6px 0; }
+  code { background: #eef1f5; padding: 1px 6px; border-radius: 4px; font-family: Consolas, monospace; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; word-break: break-all; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; white-space: nowrap; }
+  td:last-child, th:last-child { white-space: nowrap; width: 1%; }
+  .badge { display: inline-block; padding: 1px 10px; border-radius: 999px; font-size: 12px; background: #eef1f5; color: var(--muted); white-space: nowrap; }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .badge.bad { background: var(--bad-bg); color: var(--bad); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.info { background: var(--info-bg); color: var(--info); }
+  .code { font: 700 26px/1 Consolas, monospace; letter-spacing: 2px; }
+  .code.small { font-size: 15px; letter-spacing: 1px; }
+  .countdown { color: var(--muted); font-size: 13px; margin-left: 8px; }
+  .field { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px dashed var(--line); }
+  .field:last-child { border-bottom: 0; }
+  .field > label { width: 72px; color: var(--muted); flex: none; }
+  .empty { color: var(--muted); }
+  .err { color: var(--bad); }
+  .mono { font-family: Consolas, monospace; word-break: break-all; }
+  pre { max-height: 220px; overflow: auto; margin: 0; font: 12px/1.5 Consolas, monospace; background: #f7f8fa; padding: 10px; border-radius: 8px; white-space: pre-wrap; }
+  dialog { border: 0; border-radius: 14px; padding: 22px 24px; width: 540px; max-width: 94vw; box-shadow: 0 20px 60px rgba(0, 0, 0, .25); }
+  dialog::backdrop { background: rgba(15, 23, 42, .45); }
+  dialog label { display: block; margin: 12px 0 4px; font-weight: 600; }
+  dialog input[type="text"], dialog input[type="number"], dialog select { width: 100%; font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
+  dialog .check { display: flex; align-items: center; gap: 8px; margin: 10px 0; font-weight: 400; }
+  dialog .check input { width: auto; }
+  dialog .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: #1b2129; color: #fff; padding: 10px 18px; border-radius: 10px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 80vw; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cockpit Tools 上号器</h1>
+  <div class="row">
+    <span id="proxy-badge" class="badge">代理：检测中…</span>
+    <span id="cockpit-badge" class="badge"></span>
+    <button id="btn-settings">设置</button>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>1. 粘贴账号</h2>
+    <p class="hint">直接把整张卡密贴进来即可，<code>=== 卡密内容 ===</code> 这样的标题行会自动跳过；粘贴后会自动加入队列并开始上号（可在设置里关闭）。格式：<code>邮箱----密码----2FA 密钥</code>，密钥前面有没有“2FA：”都行，没有 2FA 的账号只写前两段。多个账号请分行。</p>
+    <textarea id="accounts-input" placeholder="=== 卡密内容 ===&#10;user1@example.com----password1----JBSWY3DPEHPK3PXP&#10;=== 卡密内容 ===&#10;user2@example.com----password2----KRSXG5CTMVRXEZLU"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button id="btn-parse" class="primary">解析并加入队列</button>
+      <button id="btn-paste-clipboard">从剪贴板粘贴</button>
+      <span id="parse-result" class="hint"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row between">
+      <h2>2. 队列 <span id="queue-count" class="hint"></span></h2>
+      <div class="row">
+        <button id="btn-start" class="primary">开始上号</button>
+        <button id="btn-pause">做完当前这个后暂停</button>
+        <button id="btn-stop" class="danger">立即停止</button>
+        <button id="btn-clear-finished">清除已结束的</button>
+        <button id="btn-refresh-cockpit">刷新“已在库”标记</button>
+      </div>
+    </div>
+    <p class="hint empty" id="queue-empty">队列是空的，先在上面粘贴账号。已经在 Cockpit Tools 里的账号会标记出来；授权失效（“授权异常”）的号直接照常上号，登录成功后会自动覆盖它的令牌。</p>
+    <table id="queue-table" hidden>
+      <thead><tr><th>#</th><th>邮箱</th><th>2FA 动态码</th><th>状态</th><th>说明</th><th>操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>3. 当前账号</h2>
+    <p class="hint">开始后会自动弹出一个独立的浏览器窗口（不影响你平时用的浏览器登录状态），能识别的表单会自动填写；遇到人机验证或没识别出的页面，就在那个窗口里手动操作。授权完成后窗口会自动关闭并进入下一个账号。</p>
+    <p class="empty" id="current-empty">现在没有正在上号的账号。</p>
+    <div id="current-content" hidden>
+      <div class="field"><label>邮箱</label><span id="cur-email" class="mono"></span><button class="small" data-copy="email">复制</button></div>
+      <div class="field"><label>密码</label><span id="cur-password" class="mono"></span><button class="small" id="btn-reveal">显示</button><button class="small" data-copy="password">复制</button></div>
+      <div class="field"><label>动态码</label><span id="cur-code" class="code"></span><span id="cur-countdown" class="countdown"></span><button class="small" data-copy="code">复制</button><span id="cur-code-note" class="hint"></span></div>
+      <div class="field"><label>进度</label><span id="cur-note"></span></div>
+      <div class="field"><label>授权链接</label><button class="small" data-copy="link">复制链接</button><button class="small" id="btn-open-link">在浏览器打开</button><span class="hint">浏览器没有自动弹出时用</span></div>
+      <div class="field"><label>回调链接</label><input id="callback-input" type="text" placeholder="浏览器显示无法访问 localhost 时，把地址栏里的完整链接粘到这里"><button class="small" id="btn-callback">提交</button></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>4. 导入 Cockpit Tools</h2>
+    <p class="hint">上号成功的账号会在这一轮结束后<b>自动推送</b>到 Cockpit Tools，不需要复制粘贴。推送时 Cockpit 的窗口会跳到前面显示导入进度，这里会自动核对它保存了几个账号。</p>
+    <div class="row" style="margin-top:8px">
+      <span id="push-badge" class="badge">等待上号</span>
+      <span id="push-info" class="hint"></span>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btn-push" class="primary">立即推送到 Cockpit</button>
+      <button id="btn-copy-import">复制导入 JSON（手动兜底）</button>
+      <button id="btn-open-output">打开输出文件夹</button>
+      <button id="btn-open-cockpit">打开 Cockpit Tools</button>
+    </div>
+    <p class="hint">手动兜底：打开 Cockpit Tools → Codex 账号 → 「添加账号」→「Token / JSON」页签，粘贴复制的内容后点「导入」。
+      同一个账号重复导入会覆盖更新，不会出现重复项。输出文件夹里的 JSON 就是各账号的登录凭据，不要发给别人。</p>
+  </section>
+
+  <section class="card">
+    <h2>日志</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<dialog id="settings-dialog">
+  <form method="dialog" onsubmit="return false">
+    <h2>设置</h2>
+    <label>用于登录的浏览器</label>
+    <select id="set-browser"></select>
+    <label class="check"><input type="checkbox" id="set-autofill"> 自动填写邮箱 / 密码 / 动态码（识别不了时手动填）</label>
+    <label class="check"><input type="checkbox" id="set-auto-start"> 粘贴卡密后自动加入队列并开始上号</label>
+    <label>登录方式</label>
+    <select id="set-mode">
+      <option value="auto">自动弹出独立浏览器窗口</option>
+      <option value="manual">只用授权链接（自己复制到浏览器打开）</option>
+    </select>
+    <label>每个账号的超时（分钟）</label>
+    <input type="number" id="set-timeout" min="1" max="60">
+    <label class="check"><input type="checkbox" id="set-skip"> 跳过已经在 Cockpit Tools 里的账号</label>
+    <label>换取令牌时走的代理（浏览器不受影响，照常用系统代理）</label>
+    <select id="set-proxy-mode">
+      <option value="system">跟随系统代理</option>
+      <option value="none">直连</option>
+      <option value="custom">自定义</option>
+    </select>
+    <input type="text" id="set-proxy-url" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080">
+    <div class="row" style="margin-top:12px">
+      <button type="button" id="btn-check-connection">测试令牌接口连接</button>
+      <span id="check-result" class="hint"></span>
+    </div>
+    <div class="foot">
+      <button type="button" id="btn-settings-cancel">取消</button>
+      <button type="button" id="btn-settings-save" class="primary">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var hash = new URLSearchParams(location.hash.slice(1));
+  var tokenFromHash = hash.get('t');
+  var TOKEN = tokenFromHash || sessionStorage.getItem('cl-token') || '';
+  if (tokenFromHash) {
+    sessionStorage.setItem('cl-token', tokenFromHash);
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+
+  var state = null;
+  var revealed = {};
+  var toastTimer = null;
+
+  function $(sel) { return document.querySelector(sel); }
+
+  function toast(message, isError) {
+    var el = $('#toast');
+    el.textContent = message;
+    el.style.background = isError ? '#b42318' : '#1b2129';
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, isError ? 6000 : 2600);
+  }
+
+  function api(pathname, body) {
+    var init = { headers: { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json' } };
+    if (body === undefined) init.method = 'GET';
+    else { init.method = 'POST'; init.body = JSON.stringify(body); }
+    return fetch(pathname, init).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status + ' ' + text.slice(0, 120)));
+        return data;
+      });
+    });
+  }
+
+  function guard(promise) {
+    return promise.catch(function (err) { toast(err.message || String(err), true); });
+  }
+
+  var STATUS = {
+    pending: ['待上号', ''],
+    in_progress: ['进行中', 'info'],
+    success: ['成功', 'ok'],
+    mismatch: ['账号不符', 'warn'],
+    failed: ['失败', 'bad'],
+    cancelled: ['已取消', ''],
+    skipped: ['已跳过', ''],
+  };
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function badge(text, kind) { return el('span', 'badge' + (kind ? ' ' + kind : ''), text); }
+
+  function actionButton(label, className, request, done) {
+    var button = el('button', className, label);
+    button.addEventListener('click', function () {
+      button.disabled = true;
+      guard(request()).then(function (result) { if (done && result) done(result); }).then(function () { button.disabled = false; });
+    });
+    return button;
+  }
+
+  function formatCode(code) { return code.replace(/(\d{3})(\d{3})/, '$1 $2'); }
+
+  function formatTime(ms) {
+    var d = new Date(ms);
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  // ---------- 渲染 ----------
+
+  function renderHeader() {
+    var proxy = state.proxy || {};
+    var badgeEl = $('#proxy-badge');
+    badgeEl.textContent = '令牌请求代理：' + (proxy.effective || '直连');
+    badgeEl.className = 'badge' + (proxy.effective ? ' ok' : 'warn');
+    var cockpit = $('#cockpit-badge');
+    cockpit.textContent = state.cockpitExe ? '已检测到 Cockpit Tools' : '未找到 Cockpit Tools（不能自动推送，只能手动复制 JSON）';
+    cockpit.className = 'badge' + (state.cockpitExe ? '' : 'warn');
+  }
+
+  function renderQueue() {
+    var accounts = state.accounts;
+    $('#queue-empty').hidden = accounts.length > 0;
+    $('#queue-table').hidden = accounts.length === 0;
+    var counts = {};
+    accounts.forEach(function (a) { counts[a.status] = (counts[a.status] || 0) + 1; });
+    $('#queue-count').textContent = accounts.length
+      ? '（共 ' + accounts.length + ' 个，成功 ' + (counts.success || 0) + '，失败 ' + ((counts.failed || 0) + (counts.mismatch || 0)) + '，待上号 ' + (counts.pending || 0) + '）'
+      : '';
+
+    var tbody = $('#queue-table tbody');
+    tbody.textContent = '';
+    accounts.forEach(function (a, index) {
+      var tr = document.createElement('tr');
+
+      var tdNo = el('td', '', String(index + 1));
+      var tdEmail = el('td', 'mono', a.email);
+      if (a.inCockpit) { tdEmail.appendChild(document.createElement('br')); tdEmail.appendChild(badge('已在 Cockpit 中', 'info')); }
+
+      var tdTotp = el('td');
+      if (a.totp) {
+        tdTotp.appendChild(el('span', 'code small', formatCode(a.totp.code)));
+        tdTotp.appendChild(el('span', 'countdown', a.totp.secondsLeft + 's'));
+      } else {
+        tdTotp.appendChild(el('span', a.secretWarning ? 'err' : 'empty', a.secretWarning || '无 2FA'));
+      }
+
+      var tdStatus = el('td');
+      var info = STATUS[a.status] || [a.status, ''];
+      tdStatus.appendChild(badge(info[0], info[1]));
+
+      var tdNote = el('td', a.error ? 'err' : '', a.error || a.note || '');
+      var tdOps = el('td');
+      if (a.status !== 'pending' && a.status !== 'in_progress') {
+        tdOps.appendChild(actionButton('重试', 'small', function () { return api('/api/account', { action: 'retry', id: a.id }); }));
+      }
+      if (a.status !== 'in_progress') {
+        tdOps.appendChild(actionButton('删除', 'small danger', function () { return api('/api/account', { action: 'remove', id: a.id }); }));
+      }
+
+      tr.append(tdNo, tdEmail, tdTotp, tdStatus, tdNote, tdOps);
+      tbody.appendChild(tr);
+    });
+
+    var running = state.running;
+    $('#btn-start').disabled = running || !accounts.some(function (a) { return a.status === 'pending'; });
+    $('#btn-pause').disabled = !running || state.pauseRequested;
+    $('#btn-stop').disabled = !running;
+    $('#btn-clear-finished').disabled = running || !accounts.some(function (a) { return a.status !== 'pending'; });
+  }
+
+  function renderCurrent() {
+    var current = state.accounts.find(function (a) { return a.id === state.currentId; }) || null;
+    $('#current-empty').hidden = Boolean(current);
+    $('#current-content').hidden = !current;
+    if (!current) return;
+    $('#cur-email').textContent = current.email;
+    $('#cur-password').textContent = revealed[current.id] || '••••••••••••';
+    $('#btn-reveal').textContent = revealed[current.id] ? '隐藏' : '显示';
+    if (current.totp) {
+      $('#cur-code').textContent = formatCode(current.totp.code);
+      $('#cur-countdown').textContent = current.totp.secondsLeft + ' 秒后刷新';
+    } else {
+      $('#cur-code').textContent = '—';
+      $('#cur-countdown').textContent = '';
+    }
+    $('#cur-code-note').textContent = current.secretWarning || '';
+    $('#cur-note').textContent = current.note || '';
+  }
+
+  var PUSH = {
+    sending: ['正在推送到 Cockpit…', 'info'],
+    sent: ['已发送，Cockpit 还没来取', 'warn'],
+    fetched: ['Cockpit 已取走导入包，未确认保存', 'warn'],
+    partial: ['部分导入完成', 'warn'],
+    confirmed: ['已导入 Cockpit', 'ok'],
+    error: ['推送失败', 'bad'],
+  };
+
+  function renderImport() {
+    var count = state.importedCount || 0;
+    var push = state.push;
+    var badgeEl = $('#push-badge');
+    var info = [];
+    if (!count) {
+      badgeEl.textContent = '等待上号';
+      badgeEl.className = 'badge';
+      info.push('还没有上号成功的账号。');
+    } else if (state.pushStale && (!push || push.status !== 'sending')) {
+      badgeEl.textContent = '待推送';
+      badgeEl.className = 'badge warn';
+    } else if (push) {
+      var kind = PUSH[push.status] || [push.status, ''];
+      badgeEl.textContent = kind[0];
+      badgeEl.className = 'badge ' + kind[1];
+    }
+    if (count) {
+      info.push('本轮共 ' + count + ' 个账号' + (state.runDir ? '，输出目录：' + state.runDir : ''));
+      if (push) {
+        info.push((push.reason === 'auto' ? '自动推送于 ' : '手动推送于 ') + formatTime(push.at) + (push.saved ? '，Cockpit 已保存 ' + push.saved + ' 个' : ''));
+        if (push.message) info.push(push.message);
+      }
+    }
+    $('#push-info').textContent = info.join('。');
+    var sending = Boolean(push && push.status === 'sending');
+    $('#btn-push').disabled = count === 0 || sending;
+    $('#btn-copy-import').disabled = count === 0;
+    $('#btn-open-output').disabled = !state.runDir;
+    $('#btn-open-cockpit').disabled = !state.cockpitExe;
+  }
+
+  function renderLog() {
+    $('#log').textContent = state.log.map(function (entry) { return formatTime(entry.t) + '  ' + entry.message; }).join('\n');
+  }
+
+  function render() {
+    if (!state) return;
+    renderHeader();
+    renderQueue();
+    renderCurrent();
+    renderImport();
+    renderLog();
+  }
+
+  function tick() {
+    api('/api/state').then(function (next) { state = next; render(); })
+      .catch(function (err) {
+        if (/unauthorized/i.test(err.message)) {
+          toast('地址不完整：请用黑色窗口里显示的完整网址（带 #t=... 的那一串）打开本页面', true);
+          return false;
+        }
+        toast('连不上上号器服务：' + err.message, true);
+      })
+      .then(function (stopped) { if (stopped !== false) setTimeout(tick, 800); });
+  }
+
+  // ---------- 事件 ----------
+
+  var submitting = false;
+
+  // 把输入框里的卡密加入队列；auto 为真时加入成功后直接开始上号（粘贴卡密后自动走这一步）
+  function submitAccounts(auto) {
+    if (submitting) return;
+    var textarea = $('#accounts-input');
+    if (auto && !textarea.value.trim()) return;
+    var result = $('#parse-result');
+    submitting = true;
+    api('/api/accounts', { text: textarea.value }).then(function (data) {
+      var parts = ['识别 ' + data.recognized + ' 个，新加入 ' + data.added + ' 个'];
+      if (data.errors.length) {
+        parts.push('，' + data.errors.length + ' 行无法识别：');
+        parts.push(data.errors.map(function (e) { return '第 ' + e.line + ' 行（' + e.text + '）：' + e.error; }).join('；'));
+        result.className = 'err';
+      } else {
+        result.className = 'hint';
+        textarea.value = '';
+      }
+      result.textContent = parts.join('');
+      if (!auto || !data.added) return null;
+      if (state && state.running) {
+        toast(state.pauseRequested ? '已加入队列，点“开始上号”后继续' : '已加入队列，当前账号做完后自动轮到');
+        return null;
+      }
+      return api('/api/queue', { action: 'start' }).then(function (started) {
+        if (started && started.ok) toast('已开始上号，浏览器窗口马上弹出');
+      });
+    }).catch(function (err) {
+      if (auto && /正在运行中/.test(err.message)) {
+        toast('已加入队列，当前账号做完后自动轮到');
+        return;
+      }
+      toast(err.message || String(err), true);
+    }).then(function () {
+      submitting = false;
+    });
+  }
+
+  function autoStartAfterPaste() {
+    if (!state || !state.settings.autoStartOnPaste) return;
+    submitAccounts(true);
+  }
+
+  $('#btn-parse').addEventListener('click', function () { submitAccounts(false); });
+
+  $('#accounts-input').addEventListener('paste', function () {
+    // 粘贴事件触发时输入框里还是旧内容，等浏览器把粘贴的文字填进去再读
+    setTimeout(autoStartAfterPaste, 0);
+  });
+
+  $('#btn-paste-clipboard').addEventListener('click', function () {
+    if (!navigator.clipboard || !navigator.clipboard.readText) return toast('浏览器不支持读取剪贴板，请手动粘贴', true);
+    navigator.clipboard.readText().then(function (text) {
+      var textarea = $('#accounts-input');
+      textarea.value = (textarea.value + '\n' + text).trim();
+      autoStartAfterPaste();
+    }).catch(function () { toast('读取剪贴板被拒绝，请手动粘贴', true); });
+  });
+
+  $('#btn-start').addEventListener('click', function () {
+    guard(api('/api/queue', { action: 'start' })).then(function (data) {
+      if (data && data.ok) toast('已开始，浏览器窗口马上弹出');
+    });
+  });
+  $('#btn-pause').addEventListener('click', function () { guard(api('/api/queue', { action: 'pause' })).then(function () { toast('当前账号做完后会停下'); }); });
+  $('#btn-stop').addEventListener('click', function () { guard(api('/api/queue', { action: 'stop' })).then(function () { toast('正在停止'); }); });
+  $('#btn-clear-finished').addEventListener('click', function () { guard(api('/api/queue', { action: 'clear-finished' })); });
+  $('#btn-refresh-cockpit').addEventListener('click', function () { guard(api('/api/refresh-cockpit', {})).then(function () { toast('已刷新'); }); });
+
+  document.querySelectorAll('[data-copy]').forEach(function (button) {
+    button.addEventListener('click', function () {
+      guard(api('/api/copy', { what: button.getAttribute('data-copy') })).then(function () { toast('已复制'); });
+    });
+  });
+
+  $('#btn-reveal').addEventListener('click', function () {
+    var current = state && state.accounts.find(function (a) { return a.id === state.currentId; });
+    if (!current) return;
+    if (revealed[current.id]) { delete revealed[current.id]; renderCurrent(); return; }
+    guard(api('/api/reveal', {})).then(function (data) { if (data) { revealed[current.id] = data.password; renderCurrent(); } });
+  });
+
+  $('#btn-open-link').addEventListener('click', function () { guard(api('/api/open', { target: 'link' })); });
+
+  $('#btn-callback').addEventListener('click', function () {
+    var input = $('#callback-input');
+    guard(api('/api/callback', { url: input.value })).then(function (data) {
+      if (!data) return;
+      if (data.ok) { input.value = ''; toast('已提交，正在换取令牌'); }
+      else toast(data.error, true);
+    });
+  });
+
+  function startPush() {
+    guard(api('/api/cockpit-push', {})).then(function (data) {
+      if (!data) return;
+      if (data.alreadyPushed) {
+        if (window.confirm('这一批已经推送过。如果 Cockpit 之后自己刷新过令牌，重复推送会把令牌覆盖成旧的。确定再推一次吗？')) {
+          guard(api('/api/cockpit-push', { force: true })).then(function (again) { if (again && again.ok) toast('正在重新推送'); });
+        }
+        return;
+      }
+      if (data.ok) toast('正在推送到 Cockpit Tools');
+    });
+  }
+  $('#btn-push').addEventListener('click', startPush);
+  $('#btn-copy-import').addEventListener('click', function () {
+    guard(api('/api/copy', { what: 'import' })).then(function () { toast('已复制，去 Cockpit Tools 的「Token / JSON」页签粘贴'); });
+  });
+  $('#btn-open-output').addEventListener('click', function () { guard(api('/api/open', { target: 'output' })); });
+  $('#btn-open-cockpit').addEventListener('click', function () { guard(api('/api/open', { target: 'cockpit' })); });
+
+  // ---------- 设置 ----------
+
+  var dialog = $('#settings-dialog');
+  function fillSettings() {
+    var s = state.settings;
+    var select = $('#set-browser');
+    select.textContent = '';
+    state.browsers.forEach(function (b) {
+      var option = el('option', '', b.name);
+      option.value = b.id;
+      select.appendChild(option);
+    });
+    if (!state.browsers.length) { var option = el('option', '', '未找到浏览器'); option.value = ''; select.appendChild(option); }
+    select.value = s.browserId;
+    $('#set-autofill').checked = Boolean(s.autofill);
+    $('#set-auto-start').checked = Boolean(s.autoStartOnPaste);
+    $('#set-mode').value = s.browserMode;
+    $('#set-timeout').value = s.timeoutMinutes;
+    $('#set-skip').checked = Boolean(s.skipIfInCockpit);
+    $('#set-proxy-mode').value = s.proxyMode;
+    $('#set-proxy-url').value = s.proxyUrl || '';
+    $('#check-result').textContent = state.connectionCheck ? state.connectionCheck.message : ('检测到的系统代理：' + ((state.proxy || {}).detected || '无'));
+  }
+
+  $('#btn-settings').addEventListener('click', function () { fillSettings(); dialog.showModal(); });
+  $('#btn-settings-cancel').addEventListener('click', function () { dialog.close(); });
+  $('#btn-settings-save').addEventListener('click', function () {
+    var payload = {
+      browserId: $('#set-browser').value,
+      autofill: $('#set-autofill').checked,
+      autoStartOnPaste: $('#set-auto-start').checked,
+      browserMode: $('#set-mode').value,
+      timeoutMinutes: Number($('#set-timeout').value) || 5,
+      skipIfInCockpit: $('#set-skip').checked,
+      proxyMode: $('#set-proxy-mode').value,
+      proxyUrl: $('#set-proxy-url').value.trim(),
+    };
+    if (payload.proxyMode === 'custom' && !payload.proxyUrl) return toast('请填写代理地址', true);
+    guard(api('/api/settings', payload)).then(function () { dialog.close(); toast('设置已保存'); });
+  });
+  $('#btn-check-connection').addEventListener('click', function () {
+    var result = $('#check-result');
+    result.textContent = '测试中…';
+    // 先保存当前填写的代理设置，再按它来测
+    var payload = { proxyMode: $('#set-proxy-mode').value, proxyUrl: $('#set-proxy-url').value.trim() };
+    guard(api('/api/settings', payload)).then(function () {
+      return api('/api/check-connection', {});
+    }).then(function (data) {
+      if (!data) return;
+      result.textContent = data.message;
+      result.className = data.ok ? 'hint' : 'err';
+    }).catch(function () { result.textContent = '测试失败'; });
+  });
+
+  tick();
+})();
+</script>
+</body>
+</html>

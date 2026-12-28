@@ -1,0 +1,15 @@
+{
+  "name": "cockpit-loader",
+  "version": "1.0.0",
+  "description": "把「邮箱----密码----2FA 密钥」格式的账号批量登录并自动导入 Cockpit Tools 的本地工具",
+  "private": false,
+  "license": "MIT",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test --test-force-exit --test-timeout=120000 test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

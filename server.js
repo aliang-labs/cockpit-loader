@@ -1,0 +1,699 @@
+'use strict';
+
+// Cockpit Tools 上号器 —— 入口。
+// 本地开一个只监听 127.0.0.1 的小服务：给界面提供 API，同时接收 OAuth 回调。
+
+const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+
+const core = require('./lib/core');
+const { httpRequest } = require('./lib/httpclient');
+const sysproxy = require('./lib/sysproxy');
+const browserLib = require('./lib/browser');
+const cockpitLib = require('./lib/cockpit');
+const { startCallbackServer } = require('./lib/callback');
+const { Runner } = require('./lib/runner');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function waitUntil(read, timeoutMs, intervalMs = 300) {
+  const deadline = Date.now() + timeoutMs;
+  const poll = () => {
+    const value = read();
+    if (value) return Promise.resolve(value);
+    if (Date.now() >= deadline) return Promise.resolve(null);
+    return sleep(intervalMs).then(poll);
+  };
+  return poll();
+}
+
+// 与 Cockpit Tools / Codex CLI 相同的官方 OAuth 参数
+const CONSTANTS = {
+  authorizeUrl: process.env.COCKPIT_LOADER_AUTHORIZE_URL || 'https://auth.openai.com/oauth/authorize',
+  tokenUrl: process.env.COCKPIT_LOADER_TOKEN_URL || 'https://auth.openai.com/oauth/token',
+  clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+  scope: 'openid profile email offline_access api.connectors.read api.connectors.invoke',
+  originator: 'Codex Desktop',
+};
+
+const DEFAULT_SETTINGS = {
+  browserId: 'chrome',
+  browserMode: 'auto', // auto：自动开独立浏览器窗口；manual：只给授权链接
+  autofill: true,
+  autoStartOnPaste: true, // 粘贴卡密后自动解析并开始上号
+  callbackPort: 1455,
+  timeoutMinutes: 5,
+  skipIfInCockpit: false, // 授权失效的号本来就在库里，需要重新登录，所以默认不跳过
+  proxyMode: 'system', // system：跟随系统代理；none：直连；custom：用下面填的
+  proxyUrl: '',
+  allowedHosts: ['auth.openai.com', '*.openai.com'],
+  headless: false,
+};
+
+const PERSISTED_KEYS = ['browserId', 'browserMode', 'autofill', 'autoStartOnPaste', 'timeoutMinutes', 'skipIfInCockpit', 'proxyMode', 'proxyUrl'];
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function atomicWrite(file, content) {
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, content, 'utf8');
+  fs.renameSync(temp, file);
+}
+
+function timestampForDir(now = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
+function findCockpitExecutable() {
+  const env = process.env;
+  const candidates = [
+    path.join(env.LOCALAPPDATA || '', 'Cockpit Tools', 'cockpit-tools.exe'),
+    path.join(env.LOCALAPPDATA || '', 'Programs', 'Cockpit Tools', 'cockpit-tools.exe'),
+    path.join(env.ProgramFiles || '', 'Cockpit Tools', 'cockpit-tools.exe'),
+    path.join(env['ProgramFiles(x86)'] || '', 'Cockpit Tools', 'cockpit-tools.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (path.isAbsolute(candidate) && fs.existsSync(candidate)) return candidate;
+  }
+  const installLocation = sysproxy.queryReg('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Cockpit Tools', 'InstallLocation');
+  if (installLocation) {
+    const guess = path.join(installLocation, 'cockpit-tools.exe');
+    if (fs.existsSync(guess)) return guess;
+  }
+  return null;
+}
+
+function describeTokenError(response, data) {
+  const detail = data && data.error ? data.error : {};
+  if (response.status === 403 && detail.code === 'unsupported_country_region_territory') {
+    return '令牌接口拒绝访问：当前网络出口地区不受支持，请检查代理设置';
+  }
+  if (detail.code === 'invalid_grant' || detail.code === 'token_expired') {
+    return '授权码已失效，请重试这个账号';
+  }
+  const message = typeof detail === 'string' ? detail : detail.message || detail.code || response.text.slice(0, 200);
+  return `令牌接口返回 HTTP ${response.status}：${message}`;
+}
+
+async function exchangeTokens({ code, codeVerifier, redirectUri }, { proxy, log }) {
+  const body = core.buildQuery({
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: redirectUri,
+    client_id: CONSTANTS.clientId,
+    code_verifier: codeVerifier,
+  });
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const response = await httpRequest({
+        method: 'POST',
+        url: CONSTANTS.tokenUrl,
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body,
+        proxy,
+        timeoutMs: 30000,
+      });
+      let data = null;
+      try {
+        data = JSON.parse(response.text);
+      } catch {
+        // 非 JSON 响应按状态码处理
+      }
+      if (response.status >= 500 || response.status === 429) throw new Error(`令牌接口暂时不可用（HTTP ${response.status}）`);
+      if (response.status >= 400) {
+        const err = new Error(describeTokenError(response, data));
+        err.noRetry = true;
+        throw err;
+      }
+      const tokens = data && {
+        id_token: data.id_token,
+        access_token: data.access_token,
+        refresh_token: data.refresh_token,
+      };
+      if (!tokens || !tokens.id_token || !tokens.access_token) throw new Error('令牌接口的返回里缺少 id_token / access_token');
+      return tokens;
+    } catch (err) {
+      lastError = err;
+      if (err.noRetry) break;
+      log(`换取令牌失败（第 ${attempt} 次）：${err.message}`);
+      if (attempt < 3) await sleep(800 * attempt);
+    }
+  }
+  throw lastError;
+}
+
+// 用一个必然无效的授权码探一次令牌接口，确认代理链路可用（不涉及任何账号）
+async function probeTokenEndpoint(proxy) {
+  const body = core.buildQuery({
+    grant_type: 'authorization_code',
+    code: 'connectivity-probe-invalid-code',
+    redirect_uri: 'http://localhost:1455/auth/callback',
+    client_id: CONSTANTS.clientId,
+    code_verifier: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+  });
+  const via = proxy || '直连';
+  try {
+    const response = await httpRequest({
+      method: 'POST',
+      url: CONSTANTS.tokenUrl,
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body,
+      proxy,
+      timeoutMs: 20000,
+    });
+    let data = null;
+    try {
+      data = JSON.parse(response.text);
+    } catch {
+      // 忽略
+    }
+    const code = data && data.error ? data.error.code : null;
+    if (response.status === 403 && code === 'unsupported_country_region_territory') {
+      return { ok: false, message: `令牌接口拒绝访问：当前出口地区不受支持（经 ${via}）。请换一个可用地区的代理。`, at: Date.now() };
+    }
+    if (response.status === 400 || response.status === 401) {
+      return { ok: true, message: `连接正常：令牌接口可达（经 ${via}），返回 HTTP ${response.status}`, at: Date.now() };
+    }
+    return {
+      ok: response.status < 500,
+      message: `令牌接口返回 HTTP ${response.status}（经 ${via}）`,
+      at: Date.now(),
+    };
+  } catch (err) {
+    return { ok: false, message: `连不上令牌接口（经 ${via}）：${err.message}`, at: Date.now() };
+  }
+}
+
+function setClipboard(text) {
+  return new Promise((resolve, reject) => {
+    const script =
+      '[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); if ($t.Length -gt 0) { Set-Clipboard -Value $t }';
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      windowsHide: true,
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error('写入剪贴板失败'))));
+    child.stdin.end(text, 'utf8');
+  });
+}
+
+function openExternal(target) {
+  if (process.platform === 'win32') {
+    spawn('cmd.exe', ['/c', 'start', '', target], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } else {
+    const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+    spawn(opener, [target], { detached: true, stdio: 'ignore' }).unref();
+  }
+}
+
+function openFolder(dir) {
+  if (process.platform === 'win32') {
+    spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } else {
+    openExternal(dir);
+  }
+}
+
+// 汇总文件的内容指纹：同一批账号、同一份令牌才是“已经推送过”
+function bundleHash(app) {
+  return crypto.createHash('sha256').update(JSON.stringify(app.state.imported)).digest('hex');
+}
+
+// 给界面看的推送状态：不带深链接（里面有本工具的访问令牌）和指纹
+function publicPush(app) {
+  const push = app.state.push;
+  if (!push) return null;
+  const { link, hash, ...rest } = push;
+  return rest;
+}
+
+function readBundle(app) {
+  const file = path.join(app.state.runDir || '', 'cockpit-import-all.json');
+  if (!app.state.runDir || !fs.existsSync(file)) return null;
+  return fs.readFileSync(file);
+}
+
+// 把这一轮上号成功的账号推进 Cockpit Tools：发深链接 → 等 Cockpit 来取导入包 → 从它的日志核对保存条数
+async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
+  const total = app.state.imported.length;
+  const push = {
+    status: 'sending',
+    reason,
+    at: Date.now(),
+    total,
+    saved: 0,
+    message: '',
+    hash: bundleHash(app),
+    link: '',
+  };
+  app.state.push = push;
+  const label = reason === 'auto' ? '本轮结束，自动推送' : '手动推送';
+  app.logger(`${label}到 Cockpit Tools：${total} 个账号`);
+  const { fetchMs = 20000, confirmMs = 20000 } = app.pushTimeouts;
+  try {
+    const bundleUrl = `${app.baseUrl}/api/import/bundle?t=${encodeURIComponent(app.apiToken)}&v=${push.at}`;
+    push.link = cockpitLib.buildImportDeepLink(bundleUrl);
+    // 测试里可以换成一个假的“发送”函数
+    if (send) await send({ link: push.link });
+    else await cockpitLib.sendImportDeepLink({ cockpitExe: app.cockpitExe, link: push.link });
+    const fetched = await waitUntil(() => Boolean(app.state.pushFetched && app.state.pushFetched.version === String(push.at)), fetchMs);
+    if (!fetched) {
+      push.status = 'sent';
+      push.message = 'Cockpit 没有来取导入包。确认 Cockpit Tools 已打开后点“立即推送”重试，或者用“复制导入 JSON”手动导入。';
+      app.logger(push.message);
+    } else {
+      const since = new Date(push.at);
+      const countSaved = () => cockpitLib.readSavedAccounts({ dataDir: app.cockpitDataDir, since }).length;
+      const confirmed = await waitUntil(() => (countSaved() >= total ? countSaved() : null), confirmMs);
+      push.saved = confirmed || countSaved();
+      if (push.saved >= total) {
+        push.status = 'confirmed';
+        app.logger(`Cockpit 已保存 ${push.saved} / ${total} 个账号`);
+      } else if (push.saved > 0) {
+        push.status = 'partial';
+        push.message = `Cockpit 只保存了 ${push.saved} / ${total} 个，剩下的可以点“立即推送”重试。`;
+        app.logger(push.message);
+      } else {
+        push.status = 'fetched';
+        push.message = 'Cockpit 取走了导入包，但日志里没看到保存记录。请到 Cockpit Tools 的 Codex 账号页确认。';
+        app.logger(push.message);
+      }
+    }
+  } catch (err) {
+    push.status = 'error';
+    push.message = `推送失败：${err.message || String(err)}`;
+    app.logger(push.message);
+  }
+  // 导入后账号库变了，顺手刷新“已在库中”标记
+  void app.refreshCockpitAccounts();
+  return push;
+}
+
+function createApp(options = {}) {
+  const toolDir = options.toolDir || __dirname;
+  const settingsPath = path.join(toolDir, 'settings.json');
+  const saved = options.skipSettingsFile ? {} : readJson(settingsPath);
+  const settings = { ...DEFAULT_SETTINGS, ...saved, ...(options.settings || {}) };
+
+  const log = [];
+  const logger = (message) => {
+    log.push({ t: Date.now(), message: String(message) });
+    if (log.length > 300) log.splice(0, log.length - 300);
+  };
+
+  const app = {
+    toolDir,
+    settings,
+    settingsPath,
+    skipSettingsFile: Boolean(options.skipSettingsFile),
+    log,
+    apiToken: core.randomToken(24),
+    browsers: browserLib.detectBrowsers(),
+    cockpitDataDir: options.cockpitDataDir || path.join(os.homedir(), '.cockpit_tools'),
+    cockpitExe: options.skipCockpitLookup ? null : findCockpitExecutable(),
+    cockpitSend: options.cockpitSend || null,
+    baseUrl: 'http://127.0.0.1',
+    detectedProxy: null,
+    state: { runDir: null, imported: [], importKeys: new Map(), seq: 0, connectionCheck: null, cockpitAccounts: null, push: null, pushFetched: null, pushing: false },
+  };
+  app.logger = logger;
+  // 记住的浏览器已被卸载时，退回到第一个能找到的
+  if (!app.browsers.some((b) => b.id === settings.browserId)) {
+    settings.browserId = app.browsers[0] ? app.browsers[0].id : '';
+  }
+  app.refreshDetectedProxy = () => {
+    app.detectedProxy = sysproxy.detectSystemProxy();
+    return app.detectedProxy;
+  };
+  app.effectiveProxy = () => {
+    if (settings.proxyMode === 'none') return null;
+    if (settings.proxyMode === 'custom') return String(settings.proxyUrl || '').trim() || null;
+    return app.detectedProxy;
+  };
+  app.refreshDetectedProxy();
+
+  const resolveBrowserPath = () => {
+    const browser = app.browsers.find((b) => b.id === settings.browserId) || app.browsers[0];
+    if (!browser) throw new Error('没有找到 Chrome / Edge');
+    return browser.path;
+  };
+
+  const writeResult = ({ account, tokens, summary }) => {
+    if (!app.state.runDir) app.state.runDir = path.join(toolDir, 'output', timestampForDir());
+    fs.mkdirSync(app.state.runDir, { recursive: true });
+    const authFile = core.buildAuthFile(tokens, summary);
+    const expected = account.email.toLowerCase();
+    const actual = (summary.email || '').toLowerCase();
+    const mismatch = Boolean(actual && actual !== expected);
+    app.state.seq += 1;
+    const fileName = `${String(app.state.seq).padStart(2, '0')}_${core.safeFileName(account.email)}${mismatch ? '.账号不符' : ''}.json`;
+    const filePath = path.join(app.state.runDir, fileName);
+    fs.writeFileSync(filePath, JSON.stringify(authFile, null, 2) + '\n', 'utf8');
+    let combinedFile = null;
+    if (!mismatch) {
+      // 同一个账号重新登录后，汇总文件里只留最新的一份令牌，免得把旧令牌又推回 Cockpit
+      const key = String(summary.accountId || account.email).toLowerCase();
+      const previous = app.state.importKeys.get(key);
+      if (previous === undefined) {
+        app.state.importKeys.set(key, app.state.imported.length);
+        app.state.imported.push(authFile);
+      } else {
+        app.state.imported[previous] = authFile;
+      }
+      combinedFile = path.join(app.state.runDir, 'cockpit-import-all.json');
+      atomicWrite(combinedFile, JSON.stringify(app.state.imported, null, 2));
+    }
+    return {
+      mismatch,
+      authorizedEmail: summary.email || '（令牌里没有邮箱信息）',
+      planType: summary.planType,
+      file: filePath,
+      combinedFile,
+      hasRefreshToken: Boolean(tokens.refresh_token),
+    };
+  };
+
+  const runner = new Runner({
+    settings,
+    constants: CONSTANTS,
+    log: logger,
+    startCallback: (opts) => startCallbackServer(opts),
+    launchBrowser: (opts) => browserLib.launchBrowser({ ...opts, browserPath: resolveBrowserPath(), headless: Boolean(settings.headless) }),
+    closeBrowser: (session) => browserLib.closeBrowser(session),
+    startAutofill: browserLib.startAutofill,
+    exchange: (opts) => exchangeTokens(opts, { proxy: app.effectiveProxy(), log: logger }),
+    writeResult,
+    cockpitEmails: () =>
+      new Set(
+        (app.state.cockpitAccounts || core.readCockpitAccounts(app.cockpitDataDir)).map((a) => a.email.toLowerCase()).filter(Boolean),
+      ),
+  });
+  app.runner = runner;
+  app.pushTimeouts = options.pushTimeouts || {};
+
+  // 读 Cockpit 的账号库：找得到它自带的命令行工具就走它（1.6.3 起账号文件加密，读不出邮箱），否则退回读文件
+  app.refreshCockpitAccounts = async () => {
+    if (app.cockpitExe) {
+      try {
+        app.state.cockpitAccounts = await cockpitLib.listAccounts({ cockpitExe: app.cockpitExe });
+        logger(`已读取 Cockpit 账号库：${app.state.cockpitAccounts.length} 个账号`);
+      } catch (err) {
+        logger(err.message);
+      }
+    }
+    runner.refreshCockpitFlags();
+  };
+
+  // 一轮结束后自动把成功的账号推进 Cockpit；这一批已经推过、或者正在推，就不重复
+  runner.on('finished', () => {
+    // 找不到 Cockpit、也没有注入发送函数（测试）时什么都不做，只能走手动复制
+    if (!app.cockpitExe && !app.cockpitSend) return;
+    if (!app.state.imported.length || app.state.pushing) return;
+    if (app.state.push && app.state.push.hash === bundleHash(app)) return;
+    app.state.pushing = true;
+    pushToCockpit(app, { reason: 'auto', send: app.cockpitSend }).finally(() => {
+      app.state.pushing = false;
+    });
+  });
+  return app;
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache': 'no-store', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+async function readBody(req, limit = 2 * 1024 * 1024) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw new Error('请求体过大');
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error('请求体不是合法 JSON');
+  }
+}
+
+function buildState(app) {
+  const { runner, settings } = app;
+  const current = runner.current ? runner.current.account : null;
+  return {
+    settings,
+    browsers: app.browsers,
+    proxy: { detected: app.detectedProxy, effective: app.effectiveProxy() },
+    running: runner.running,
+    pauseRequested: runner.pauseRequested,
+    stopRequested: runner.stopRequested,
+    currentId: current ? current.id : null,
+    accounts: runner.snapshot(),
+    log: app.log.slice(-150),
+    runDir: app.state.runDir,
+    importedCount: app.state.imported.length,
+    push: publicPush(app),
+    // 上次推送之后又有新登录的账号，或者令牌更新了
+    pushStale: app.state.imported.length > 0 && bundleHash(app) !== (app.state.push ? app.state.push.hash : ''),
+    cockpitExe: app.cockpitExe,
+    cockpitDataDir: app.cockpitDataDir,
+    connectionCheck: app.state.connectionCheck,
+    platform: process.platform,
+  };
+}
+
+function createRequestHandler(app) {
+  const { runner, settings } = app;
+  const indexFile = path.join(app.toolDir, 'public', 'index.html');
+
+  return async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    try {
+      const host = req.headers.host || '';
+      if (!/^(127\.0\.0\.1|localhost):\d+$/.test(host)) return sendJson(res, 403, { error: 'forbidden host' });
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) return sendJson(res, 403, { error: 'forbidden origin' });
+
+      if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+        const html = fs.readFileSync(indexFile);
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache': 'no-store', 'content-length': html.length });
+        return res.end(html);
+      }
+      if (url.pathname === '/favicon.ico') {
+        res.writeHead(204);
+        return res.end();
+      }
+
+      // 这一条是 Cockpit 那边的程序来取导入包，带不了请求头，所以令牌放在查询参数里
+      if (req.method === 'GET' && url.pathname === '/api/import/bundle') {
+        if (url.searchParams.get('t') !== app.apiToken) return sendJson(res, 401, { error: 'unauthorized' });
+        const data = readBundle(app);
+        if (!data) return sendJson(res, 404, { error: '还没有上号成功的账号' });
+        app.state.pushFetched = { at: Date.now(), version: url.searchParams.get('v') };
+        app.logger(`Cockpit 取走了导入包（${app.state.imported.length} 个账号）`);
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache': 'no-store', 'content-length': data.length });
+        return res.end(data);
+      }
+
+      const authorization = req.headers.authorization || '';
+      if (authorization !== `Bearer ${app.apiToken}`) return sendJson(res, 401, { error: 'unauthorized' });
+
+      if (req.method === 'GET' && url.pathname === '/api/state') return sendJson(res, 200, buildState(app));
+
+      if (req.method === 'GET' && url.pathname === '/api/import/all') {
+        const data = readBundle(app);
+        if (!data) return sendJson(res, 404, { error: '还没有上号成功的账号' });
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': 'attachment; filename="cockpit-import-all.json"' });
+        return res.end(data);
+      }
+
+      if (req.method === 'POST') {
+        const body = await readBody(req);
+        switch (url.pathname) {
+          case '/api/accounts': {
+            const parsed = core.parseAccountsText(body.text);
+            const added = runner.addAccounts(parsed.accounts);
+            const skipped = parsed.accounts.length - added;
+            app.logger(`解析账号：识别 ${parsed.accounts.length} 个，加入队列 ${added} 个${skipped ? `，已在队列 ${skipped} 个` : ''}${parsed.errors.length ? `，无法识别 ${parsed.errors.length} 行` : ''}`);
+            return sendJson(res, 200, { added, errors: parsed.errors, recognized: parsed.accounts.length });
+          }
+          case '/api/queue': {
+            if (body.action === 'start') {
+              const result = await runner.start();
+              return sendJson(res, result.ok ? 200 : 400, result);
+            }
+            if (body.action === 'pause') runner.requestPause();
+            else if (body.action === 'stop') runner.requestStop();
+            else if (body.action === 'clear-finished') runner.clearFinished();
+            else if (body.action === 'clear-all') {
+              if (!runner.clearAll()) return sendJson(res, 400, { error: '运行中不能清空队列' });
+            } else return sendJson(res, 400, { error: 'unknown action' });
+            return sendJson(res, 200, { ok: true });
+          }
+          case '/api/account': {
+            if (body.action === 'remove') {
+              const removed = runner.removeAccount(body.id);
+              return sendJson(res, removed ? 200 : 400, removed ? { ok: true } : { error: '该账号正在上号，不能删除' });
+            }
+            if (body.action === 'retry') {
+              const ok = runner.retryAccount(body.id);
+              return sendJson(res, ok ? 200 : 400, ok ? { ok } : { error: '运行中或该账号正在上号，不能重试' });
+            }
+            return sendJson(res, 400, { error: 'unknown action' });
+          }
+          case '/api/callback':
+            return sendJson(res, 200, runner.submitCallback(String(body.url || '')));
+          case '/api/refresh-cockpit': {
+            app.refreshDetectedProxy();
+            await app.refreshCockpitAccounts();
+            return sendJson(res, 200, { ok: true, count: app.state.cockpitAccounts ? app.state.cockpitAccounts.length : null });
+          }
+          case '/api/cockpit-push': {
+            if (app.state.pushing) return sendJson(res, 409, { error: '正在推送中，请稍候' });
+            if (!app.cockpitExe && !app.cockpitSend) return sendJson(res, 400, { error: '没有找到 Cockpit Tools，不能自动推送。请用“复制导入 JSON”手动导入' });
+            if (!app.state.imported.length) return sendJson(res, 400, { error: '还没有上号成功的账号' });
+            const last = app.state.push;
+            // 同一批已经推过且没有变化：不悄悄重推。Cockpit 自己刷新过令牌的话，重推会把令牌覆盖成旧的。
+            if (body.force !== true && last && last.hash === bundleHash(app) && last.status !== 'sent' && last.status !== 'error') {
+              return sendJson(res, 200, { ok: true, alreadyPushed: true, push: publicPush(app) });
+            }
+            app.state.pushing = true;
+            pushToCockpit(app, { reason: 'manual', send: app.cockpitSend }).finally(() => {
+              app.state.pushing = false;
+            });
+            return sendJson(res, 200, { ok: true, push: publicPush(app) });
+          }
+          case '/api/settings': {
+            for (const key of PERSISTED_KEYS) {
+              if (body[key] === undefined) continue;
+              if (typeof DEFAULT_SETTINGS[key] === 'boolean') settings[key] = Boolean(body[key]);
+              else if (typeof DEFAULT_SETTINGS[key] === 'number') settings[key] = Number(body[key]) || DEFAULT_SETTINGS[key];
+              else settings[key] = String(body[key]);
+            }
+            app.refreshDetectedProxy();
+            if (!app.skipSettingsFile) atomicWrite(app.settingsPath, JSON.stringify(pick(settings, PERSISTED_KEYS), null, 2));
+            runner.refreshCockpitFlags();
+            return sendJson(res, 200, { ok: true, settings: pick(settings, PERSISTED_KEYS) });
+          }
+          case '/api/check-connection': {
+            app.state.connectionCheck = await probeTokenEndpoint(app.effectiveProxy());
+            return sendJson(res, 200, app.state.connectionCheck);
+          }
+          case '/api/copy': {
+            const account = body.id ? runner.findAccount(body.id) : runner.current ? runner.current.account : null;
+            let text = '';
+            if (body.what === 'import') {
+              const data = readBundle(app);
+              if (!data) return sendJson(res, 400, { error: '还没有上号成功的账号' });
+              text = data.toString('utf8');
+            } else if (body.what === 'link') {
+              if (!account || !account.authUrl) return sendJson(res, 400, { error: '当前账号没有可用的授权链接' });
+              text = account.authUrl;
+            } else {
+              if (!account) return sendJson(res, 400, { error: '找不到这个账号' });
+              if (body.what === 'email') text = account.email;
+              else if (body.what === 'password') text = account.password;
+              else if (body.what === 'code') {
+                const status = core.totpStatus(account.secretBuffer);
+                if (!status) return sendJson(res, 400, { error: '这个账号没有可用的 2FA 密钥' });
+                text = status.code;
+              } else return sendJson(res, 400, { error: 'unknown copy target' });
+            }
+            await setClipboard(text);
+            return sendJson(res, 200, { ok: true });
+          }
+          case '/api/reveal': {
+            const account = body.id ? runner.findAccount(body.id) : runner.current ? runner.current.account : null;
+            if (!account) return sendJson(res, 400, { error: '找不到这个账号' });
+            return sendJson(res, 200, { password: account.password });
+          }
+          case '/api/open': {
+            if (body.target === 'output') {
+              if (!app.state.runDir) return sendJson(res, 400, { error: '还没有输出目录' });
+              openFolder(app.state.runDir);
+            } else if (body.target === 'cockpit') {
+              if (!app.cockpitExe) return sendJson(res, 400, { error: '没有找到 Cockpit Tools 的安装位置' });
+              spawn(app.cockpitExe, [], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+            } else if (body.target === 'link') {
+              const account = runner.current ? runner.current.account : null;
+              if (!account || !account.authUrl) return sendJson(res, 400, { error: '当前账号没有可用的授权链接' });
+              openExternal(account.authUrl);
+            } else return sendJson(res, 400, { error: 'unknown open target' });
+            return sendJson(res, 200, { ok: true });
+          }
+          default:
+            return sendJson(res, 404, { error: 'not found' });
+        }
+      }
+
+      return sendJson(res, 404, { error: 'not found' });
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message || String(err) });
+    }
+  };
+}
+
+function pick(object, keys) {
+  const out = {};
+  for (const key of keys) out[key] = object[key];
+  return out;
+}
+
+async function startServer(app, { port = 0, host = '127.0.0.1' } = {}) {
+  const server = http.createServer(createRequestHandler(app));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, resolve);
+  });
+  const actualPort = server.address().port;
+  app.baseUrl = `http://127.0.0.1:${actualPort}`;
+  return {
+    server,
+    port: actualPort,
+    url: `${app.baseUrl}/#t=${app.apiToken}`,
+    close: () =>
+      new Promise((resolve) => {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+function main() {
+  const app = createApp();
+  const port = Number(process.env.COCKPIT_LOADER_UI_PORT || 0);
+  startServer(app, { port })
+    .then(({ url }) => {
+      console.log('');
+      console.log('  Cockpit Tools 上号器 已启动');
+      console.log(`  界面地址：${url}`);
+      console.log('  请保持这个窗口开着；关闭窗口即退出工具。');
+      console.log('');
+      if (!process.argv.includes('--no-open')) openExternal(url);
+      void app.refreshCockpitAccounts();
+    })
+    .catch((err) => {
+      console.error(`启动失败：${err.message}`);
+      process.exit(1);
+    });
+}
+
+module.exports = { createApp, startServer, pushToCockpit, CONSTANTS, DEFAULT_SETTINGS, exchangeTokens, probeTokenEndpoint, setClipboard, openExternal };
+
+if (require.main === module) main();
