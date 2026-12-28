@@ -11,7 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const core = require('./lib/core');
-const { httpRequest } = require('./lib/httpclient');
+const { httpRequest, parseProxy, maskProxy } = require('./lib/httpclient');
 const sysproxy = require('./lib/sysproxy');
 const browserLib = require('./lib/browser');
 const cockpitLib = require('./lib/cockpit');
@@ -20,9 +20,41 @@ const { Runner } = require('./lib/runner');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// 打包成 exe 后，程序资源在只读快照里（__dirname），设置和输出要写到 exe 旁边
+// 打包成 exe 后，程序资源在只读快照里（__dirname），设置和输出默认写到 exe 旁边
 const assetDir = __dirname;
-const dataDir = process.pkg ? path.dirname(process.execPath) : __dirname;
+const preferredDataDir = process.pkg ? path.dirname(process.execPath) : __dirname;
+
+function isDirWritable(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, `.cockpit-loader-write-test-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, '');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 数据目录优先级：环境变量指定 > exe/源码目录（可写时）> 用户目录下的回退位置
+function resolveDataDir({ preferred = preferredDataDir, env = process.env, fallback } = {}) {
+  const explicit = String(env.COCKPIT_LOADER_DATA_DIR || '').trim();
+  if (explicit) {
+    const dir = path.resolve(explicit);
+    if (!isDirWritable(dir)) throw new Error(`数据目录不可写：${dir}（请检查 COCKPIT_LOADER_DATA_DIR）`);
+    return { dir, notice: '' };
+  }
+  if (isDirWritable(preferred)) return { dir: preferred, notice: '' };
+  const fallbackDir =
+    fallback ||
+    (process.platform === 'win32' && env.LOCALAPPDATA
+      ? path.join(env.LOCALAPPDATA, 'CockpitLoader')
+      : path.join(os.homedir(), '.cockpit-loader'));
+  if (isDirWritable(fallbackDir)) {
+    return { dir: fallbackDir, notice: `程序目录不可写，数据改存到：${fallbackDir}` };
+  }
+  throw new Error(`数据目录不可写：${preferred}（回退目录也不可用：${fallbackDir}）`);
+}
 
 function waitUntil(read, timeoutMs, intervalMs = 300) {
   const deadline = Date.now() + timeoutMs;
@@ -59,6 +91,46 @@ const DEFAULT_SETTINGS = {
 };
 
 const PERSISTED_KEYS = ['browserId', 'browserMode', 'autofill', 'autoStartOnPaste', 'timeoutMinutes', 'skipIfInCockpit', 'proxyMode', 'proxyUrl'];
+
+// 读取 settings.json 时的宽松校验：无效项忽略并退回默认值，避免手改坏的配置文件导致运行时出错
+function sanitizeSavedSettings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const key of PERSISTED_KEYS) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof DEFAULT_SETTINGS[key] === 'boolean') {
+      if (typeof value === 'boolean') out[key] = value;
+    } else if (key === 'timeoutMinutes') {
+      const minutes = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+      if (Number.isFinite(minutes) && minutes >= 1 && minutes <= 60) out[key] = minutes;
+    } else if (key === 'browserMode') {
+      if (value === 'auto' || value === 'manual') out[key] = value;
+    } else if (key === 'proxyMode') {
+      if (value === 'system' || value === 'none' || value === 'custom') out[key] = value;
+    } else if (key === 'proxyUrl') {
+      if (typeof value === 'string') out[key] = value.trim();
+    } else if (key === 'browserId') {
+      if (typeof value === 'string') out[key] = value;
+    }
+  }
+  if (out.proxyMode === 'custom') {
+    let valid = false;
+    if (out.proxyUrl) {
+      try {
+        parseProxy(out.proxyUrl);
+        valid = true;
+      } catch {
+        valid = false;
+      }
+    }
+    if (!valid) {
+      out.proxyMode = DEFAULT_SETTINGS.proxyMode;
+      out.proxyUrl = '';
+    }
+  }
+  return out;
+}
 
 function readJson(file) {
   try {
@@ -118,7 +190,7 @@ function describeTokenError(response, data) {
   return `令牌接口返回 HTTP ${response.status}：${message}`;
 }
 
-async function exchangeTokens({ code, codeVerifier, redirectUri }, { proxy, log }) {
+async function exchangeTokens({ code, codeVerifier, redirectUri }, { proxy, getProxy, log }) {
   const body = core.buildQuery({
     grant_type: 'authorization_code',
     code,
@@ -129,12 +201,14 @@ async function exchangeTokens({ code, codeVerifier, redirectUri }, { proxy, log 
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
+      // 第二、三次重试强制重新读取系统代理：用户可能在程序启动后才打开代理软件
+      const currentProxy = getProxy ? getProxy(attempt > 1) : proxy;
       const response = await httpRequest({
         method: 'POST',
         url: CONSTANTS.tokenUrl,
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
         body,
-        proxy,
+        proxy: currentProxy,
         timeoutMs: 30000,
       });
       let data = null;
@@ -175,7 +249,7 @@ async function probeTokenEndpoint(proxy) {
     client_id: CONSTANTS.clientId,
     code_verifier: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
   });
-  const via = proxy || '直连';
+  const via = proxy ? maskProxy(proxy) : '直连';
   try {
     const response = await httpRequest({
       method: 'POST',
@@ -285,6 +359,8 @@ async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
     const { fetchMs = 20000, confirmMs = 20000 } = app.pushTimeouts;
     const bundleUrl = `${app.baseUrl}/api/import/bundle?t=${encodeURIComponent(app.apiToken)}&v=${encodeURIComponent(version)}`;
     push.link = cockpitLib.buildImportDeepLink(bundleUrl);
+    // 必须在发深链接之前记下日志偏移，否则快速保存的记录会被当成推送前已有内容
+    const savedLogTail = cockpitLib.createSavedLogTail(app.cockpitDataDir);
     // 测试里可以换成一个假的“发送”函数
     if (send) await send({ link: push.link });
     else await cockpitLib.sendImportDeepLink({ cockpitExe: app.cockpitExe, link: push.link });
@@ -294,10 +370,17 @@ async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
       push.message = 'Cockpit 没有来取导入包。确认 Cockpit Tools 已打开后点“立即推送”重试，或者用“复制导入 JSON”手动导入。';
       app.logger(push.message);
     } else {
-      const since = new Date(push.at);
-      const countSaved = () => cockpitLib.readSavedAccounts({ dataDir: app.cockpitDataDir, since }).length;
-      const confirmed = await waitUntil(() => (countSaved() >= total ? countSaved() : null), confirmMs);
-      push.saved = confirmed || countSaved();
+      let savedCount = 0;
+      const pollSaved = () => {
+        savedCount += savedLogTail.readNew().length;
+        return savedCount;
+      };
+      const confirmed = await waitUntil(() => {
+        const count = pollSaved();
+        return count >= total ? count : null;
+      }, confirmMs);
+      if (!confirmed) pollSaved();
+      push.saved = savedCount;
       if (push.saved >= total) {
         push.status = 'confirmed';
         app.logger(`Cockpit 已保存 ${push.saved} / ${total} 个账号`);
@@ -326,9 +409,9 @@ async function pushToCockpit(app, { reason = 'manual', send = null } = {}) {
 }
 
 function createApp(options = {}) {
-  const toolDir = options.toolDir || dataDir;
+  const toolDir = options.toolDir || resolveDataDir().dir;
   const settingsPath = path.join(toolDir, 'settings.json');
-  const saved = options.skipSettingsFile ? {} : readJson(settingsPath);
+  const saved = options.skipSettingsFile ? {} : sanitizeSavedSettings(readJson(settingsPath));
   const settings = { ...DEFAULT_SETTINGS, ...saved, ...(options.settings || {}) };
 
   const log = [];
@@ -350,6 +433,7 @@ function createApp(options = {}) {
     cockpitSend: options.cockpitSend || null,
     baseUrl: 'http://127.0.0.1',
     detectedProxy: null,
+    detectedProxyAt: 0,
     state: {
       runDir: null,
       imported: [],
@@ -372,12 +456,20 @@ function createApp(options = {}) {
   }
   app.refreshDetectedProxy = () => {
     app.detectedProxy = sysproxy.detectSystemProxy();
+    app.detectedProxyAt = Date.now();
     return app.detectedProxy;
   };
   app.effectiveProxy = () => {
     if (settings.proxyMode === 'none') return null;
     if (settings.proxyMode === 'custom') return String(settings.proxyUrl || '').trim() || null;
     return app.detectedProxy;
+  };
+  app.proxyForToken = (refresh = false) => {
+    if (settings.proxyMode === 'system') {
+      const maxAgeMs = 5000;
+      if (refresh || !app.detectedProxyAt || Date.now() - app.detectedProxyAt > maxAgeMs) app.refreshDetectedProxy();
+    }
+    return app.effectiveProxy();
   };
   app.refreshDetectedProxy();
 
@@ -433,7 +525,7 @@ function createApp(options = {}) {
     launchBrowser: (opts) => browserLib.launchBrowser({ ...opts, browserPath: resolveBrowserPath(), headless: Boolean(settings.headless) }),
     closeBrowser: (session) => browserLib.closeBrowser(session),
     startAutofill: browserLib.startAutofill,
-    exchange: (opts) => exchangeTokens(opts, { proxy: app.effectiveProxy(), log: logger }),
+    exchange: (opts) => exchangeTokens(opts, { getProxy: (refresh) => app.proxyForToken(refresh), log: logger }),
     writeResult,
     cockpitEmails: () =>
       new Set(
@@ -517,10 +609,15 @@ async function readBody(req, limit = 2 * 1024 * 1024) {
 function buildState(app) {
   const { runner, settings } = app;
   const current = runner.current ? runner.current.account : null;
+  // 状态轮询时顺便按缓存时效刷新系统代理，界面上的代理信息能跟上系统设置变化
+  const effectiveProxy = app.proxyForToken(false);
   return {
     settings,
     browsers: app.browsers,
-    proxy: { detected: app.detectedProxy, effective: app.effectiveProxy() },
+    proxy: {
+      detected: app.detectedProxy ? maskProxy(app.detectedProxy) : null,
+      effective: effectiveProxy ? maskProxy(effectiveProxy) : null,
+    },
     running: runner.running,
     pauseRequested: runner.pauseRequested,
     stopRequested: runner.stopRequested,
@@ -528,6 +625,7 @@ function buildState(app) {
     accounts: runner.snapshot(),
     log: app.log.slice(-150),
     runDir: app.state.runDir,
+    dataDir: app.toolDir,
     importedCount: app.state.imported.length,
     push: publicPush(app),
     // 上次推送之后又有新登录的账号，或者令牌更新了
@@ -537,6 +635,45 @@ function buildState(app) {
     connectionCheck: app.state.connectionCheck,
     platform: process.platform,
   };
+}
+
+// 设置接口的参数校验：前端 input 的 min/max 挡不住直接调接口的请求
+function validateSettingsPatch(app, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('设置参数格式不正确');
+  const patch = {};
+  for (const key of PERSISTED_KEYS) {
+    const value = body[key];
+    if (value === undefined) continue;
+    if (typeof DEFAULT_SETTINGS[key] === 'boolean') {
+      if (typeof value !== 'boolean') throw new Error(`设置项 ${key} 必须是 true 或 false`);
+      patch[key] = value;
+    } else if (key === 'timeoutMinutes') {
+      const minutes = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+      if (!Number.isFinite(minutes) || minutes < 1 || minutes > 60) throw new Error('每个账号的超时需在 1–60 分钟之间');
+      patch[key] = minutes;
+    } else if (key === 'browserMode') {
+      if (value !== 'auto' && value !== 'manual') throw new Error('登录方式只能是 auto 或 manual');
+      patch[key] = value;
+    } else if (key === 'proxyMode') {
+      if (value !== 'system' && value !== 'none' && value !== 'custom') throw new Error('代理模式只能是 system、none 或 custom');
+      patch[key] = value;
+    } else if (key === 'proxyUrl' || key === 'browserId') {
+      if (value !== null && typeof value !== 'string') throw new Error(key === 'proxyUrl' ? '代理地址必须是文本' : '浏览器选项格式不正确');
+      patch[key] = key === 'proxyUrl' ? String(value || '').trim() : String(value || '');
+    } else {
+      patch[key] = String(value);
+    }
+  }
+  if (patch.browserId && app.browsers.length && !app.browsers.some((b) => b.id === patch.browserId)) {
+    throw new Error('没有找到所选的浏览器');
+  }
+  const proxyMode = patch.proxyMode === undefined ? app.settings.proxyMode : patch.proxyMode;
+  const proxyUrl = patch.proxyUrl === undefined ? String(app.settings.proxyUrl || '').trim() : patch.proxyUrl;
+  if (proxyMode === 'custom') {
+    if (!proxyUrl) throw new Error('使用自定义代理时请填写代理地址');
+    parseProxy(proxyUrl);
+  }
+  return patch;
 }
 
 function createRequestHandler(app) {
@@ -649,19 +786,20 @@ function createRequestHandler(app) {
             return sendJson(res, 200, { ok: true, push: publicPush(app) });
           }
           case '/api/settings': {
-            for (const key of PERSISTED_KEYS) {
-              if (body[key] === undefined) continue;
-              if (typeof DEFAULT_SETTINGS[key] === 'boolean') settings[key] = Boolean(body[key]);
-              else if (typeof DEFAULT_SETTINGS[key] === 'number') settings[key] = Number(body[key]) || DEFAULT_SETTINGS[key];
-              else settings[key] = String(body[key]);
+            let patch;
+            try {
+              patch = validateSettingsPatch(app, body || {});
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message || String(err) });
             }
+            Object.assign(settings, patch);
             app.refreshDetectedProxy();
             if (!app.skipSettingsFile) atomicWrite(app.settingsPath, JSON.stringify(pick(settings, PERSISTED_KEYS), null, 2));
             runner.refreshCockpitFlags();
             return sendJson(res, 200, { ok: true, settings: pick(settings, PERSISTED_KEYS) });
           }
           case '/api/check-connection': {
-            app.state.connectionCheck = await probeTokenEndpoint(app.effectiveProxy());
+            app.state.connectionCheck = await probeTokenEndpoint(app.proxyForToken(true));
             return sendJson(res, 200, app.state.connectionCheck);
           }
           case '/api/copy': {
@@ -745,17 +883,26 @@ async function startServer(app, { port = 0, host = '127.0.0.1' } = {}) {
 }
 
 function main() {
-  const app = createApp();
+  let resolved;
+  try {
+    resolved = resolveDataDir();
+  } catch (err) {
+    console.error(`启动失败：${err.message}`);
+    process.exit(1);
+  }
+  const app = createApp({ toolDir: resolved.dir });
   const port = Number(process.env.COCKPIT_LOADER_UI_PORT || 0);
   startServer(app, { port })
     .then(({ url }) => {
       console.log('');
       console.log('  Cockpit Tools 上号器 已启动');
       console.log(`  界面地址：${url}`);
+      console.log(`  数据目录：${resolved.dir}${resolved.notice ? `（${resolved.notice}）` : ''}`);
       console.log('  请保持这个窗口开着；关闭窗口即退出工具。');
       console.log('');
       if (!process.argv.includes('--no-open')) openExternal(url);
       void app.refreshCockpitAccounts();
+      void browserLib.cleanupStaleProfiles().catch(() => {});
     })
     .catch((err) => {
       console.error(`启动失败：${err.message}`);
@@ -763,6 +910,17 @@ function main() {
     });
 }
 
-module.exports = { createApp, startServer, pushToCockpit, CONSTANTS, DEFAULT_SETTINGS, exchangeTokens, probeTokenEndpoint, setClipboard, openExternal };
+module.exports = {
+  createApp,
+  startServer,
+  pushToCockpit,
+  CONSTANTS,
+  DEFAULT_SETTINGS,
+  exchangeTokens,
+  probeTokenEndpoint,
+  setClipboard,
+  openExternal,
+  resolveDataDir,
+};
 
 if (require.main === module) main();

@@ -10,11 +10,13 @@ const os = require('node:os');
 const path = require('node:path');
 
 const core = require('../lib/core');
-const { httpRequest, parseProxy } = require('../lib/httpclient');
+const { httpRequest, parseProxy, maskProxy } = require('../lib/httpclient');
 const sysproxy = require('../lib/sysproxy');
+const cockpitLib = require('../lib/cockpit');
 const { startCallbackServer } = require('../lib/callback');
 const { Runner } = require('../lib/runner');
 const browserLib = require('../lib/browser');
+const { createApp, startServer, resolveDataDir, DEFAULT_SETTINGS } = require('../server');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -573,12 +575,26 @@ test('httpRequest 经 SOCKS5 代理转发', async () => {
   }
 });
 
-test('代理地址解析兼容常见写法', () => {
-  assert.deepEqual(parseProxy('127.0.0.1:7890'), { type: 'http', host: '127.0.0.1', port: 7890, username: null, password: null });
+test('代理地址解析兼容常见写法，支持 https 代理并隐藏账号密码', () => {
+  assert.deepEqual(parseProxy('127.0.0.1:7890'), { type: 'http', secure: false, host: '127.0.0.1', port: 7890, username: null, password: null });
   assert.equal(parseProxy('socks5h://127.0.0.1:1080').type, 'socks5');
   assert.equal(parseProxy('socks5://127.0.0.1').port, 1080);
+  assert.deepEqual(parseProxy('https://u:p%40x@proxy.example'), {
+    type: 'http',
+    secure: true,
+    host: 'proxy.example',
+    port: 443,
+    username: 'u',
+    password: 'p@x',
+  });
+  assert.equal(maskProxy('http://u:p@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(maskProxy('socks5://user:pass@127.0.0.1:1080'), 'socks5://***@127.0.0.1:1080');
+  assert.equal(maskProxy('http://user:p@ss@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(maskProxy('http://127.0.0.1:7890'), 'http://127.0.0.1:7890');
+  assert.equal(maskProxy(null), null);
   assert.throws(() => parseProxy('ftp://x'), /不支持/);
   assert.throws(() => parseProxy('http://'), /格式/);
+  assert.throws(() => parseProxy('http://user:secret@'), (err) => /格式/.test(err.message) && !err.message.includes('secret'));
 });
 
 test('系统代理检测优先读环境变量', () => {
@@ -646,14 +662,16 @@ function makeStubDeps(overrides = {}) {
   const deps = {
     settings,
     constants: { authorizeUrl: 'http://example.invalid/authorize', clientId: 'cid', scope: 'scopeA', originator: 'origin' },
-    log: () => {},
+    log: overrides.log || (() => {}),
     startCallback: (opts) => startCallbackServer({ ...opts, preferredPort: 0 }),
     launchBrowser: async () => {
       calls.launch += 1;
       if (overrides.browser) return overrides.browser();
       throw new Error('桩环境没有浏览器');
     },
-    closeBrowser: async () => {},
+    closeBrowser: async (session) => {
+      if (overrides.closeBrowser) return overrides.closeBrowser(session);
+    },
     startAutofill: () => () => {},
     exchange: async (input) => {
       calls.exchange.push(input);
@@ -880,5 +898,312 @@ test('浏览器启动失败时把临时配置目录清掉，页面选择优先�
     assert.equal(fs.existsSync(path.join(dir, 'profile-x')), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('关闭浏览器失败不会中断队列里的下一个账号', async () => {
+  const logs = [];
+  const { deps } = makeStubDeps({
+    settings: { browserMode: 'auto' },
+    log: (message) => logs.push(message),
+    browser: () => ({ debuggingPort: 0, profileDir: 'x', exited: new Promise(() => {}) }),
+    closeBrowser: async () => {
+      throw new Error('临时目录被占用');
+    },
+  });
+  const runner = new Runner(deps);
+  runner.addAccounts(parsedAccounts('a@x.com', 'b@x.com'));
+  assert.equal((await runner.start()).ok, true);
+  await waitFor(() => runner.current);
+  runner.submitCallback(`code=abc&state=${runner.current.state}`);
+  await waitFor(() => runner.accounts[0].status === 'success' && runner.current && runner.current.account.email === 'b@x.com');
+  runner.submitCallback(`code=abc&state=${runner.current.state}`);
+  await waitFor(() => !runner.running);
+  assert.deepEqual(
+    runner.accounts.map((a) => a.status),
+    ['success', 'success'],
+  );
+  assert.ok(logs.some((line) => /关闭浏览器失败.*临时目录被占用/.test(line)));
+});
+
+// ---------------------------------------------------------------------------
+// 日志增量核对、代理动态检测、数据目录与配置校验
+// ---------------------------------------------------------------------------
+
+test('按新增内容核对 Cockpit 日志：推送前的旧记录不算，分块追加和跨天新文件都能数到', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-log-tail-'));
+  try {
+    const logs = path.join(dir, 'logs');
+    fs.mkdirSync(logs);
+    const stamp = (second) => `2026-12-19T23:59:${second}.000000+08:00  INFO Codex 账号已保存: email=a***@x.com, account_id=Some("x")`;
+    const file1 = path.join(logs, 'app.log.2026-12-19');
+    fs.writeFileSync(file1, `${stamp('00')}\n`, 'utf8');
+    const tail = cockpitLib.createSavedLogTail(dir);
+    assert.deepEqual(tail.readNew(), []);
+
+    // 分块追加：恰好把“账号”两个字从 UTF-8 字节中间切开，换行前不计数
+    const bytes = Buffer.from(`${stamp('01')}\n`, 'utf8');
+    const cut = bytes.indexOf(Buffer.from('账号', 'utf8')) + 1;
+    fs.appendFileSync(file1, bytes.subarray(0, cut));
+    assert.deepEqual(tail.readNew(), []);
+    fs.appendFileSync(file1, bytes.subarray(cut));
+    assert.deepEqual(tail.readNew(), ['2026-12-19T23:59:01']);
+
+    fs.appendFileSync(file1, `${stamp('02')}\r\n`, 'utf8');
+    const file2 = path.join(logs, 'app.log.2026-12-20');
+    fs.writeFileSync(
+      file2,
+      '2026-12-20T00:00:05.000000+08:00  INFO Codex 账号已保存: email=b***@x.com, account_id=Some("y")\r\n',
+      'utf8',
+    );
+    assert.deepEqual(tail.readNew(), ['2026-12-19T23:59:02', '2026-12-20T00:00:05']);
+    assert.deepEqual(tail.readNew(), []);
+
+    // 只认 app.log.YYYY-MM-DD
+    fs.appendFileSync(
+      path.join(logs, 'codex-api.log.2026-12-20'),
+      '2026-12-20T00:00:06.000000+08:00  INFO Codex 账号已保存: email=c***@x.com\n',
+      'utf8',
+    );
+    assert.deepEqual(tail.readNew(), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('数据目录：环境变量优先，程序目录不可写时回退到用户目录', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-datadir-'));
+  try {
+    const envDir = path.join(root, 'env-data');
+    const explicit = resolveDataDir({ preferred: path.join(root, 'unused'), env: { COCKPIT_LOADER_DATA_DIR: envDir }, fallback: path.join(root, 'fallback') });
+    assert.equal(explicit.dir, path.resolve(envDir));
+    assert.equal(explicit.notice, '');
+    assert.equal(fs.existsSync(envDir), true);
+
+    const preferred = path.join(root, 'preferred');
+    const normal = resolveDataDir({ preferred, env: {}, fallback: path.join(root, 'fallback') });
+    assert.equal(normal.dir, path.resolve(preferred));
+    assert.equal(normal.notice, '');
+    assert.equal(fs.existsSync(preferred), true);
+
+    const blocker = path.join(root, 'not-a-dir');
+    fs.writeFileSync(blocker, 'x');
+    const fallback = path.join(root, 'fallback');
+    const moved = resolveDataDir({ preferred: path.join(blocker, 'sub'), env: {}, fallback });
+    assert.equal(moved.dir, path.resolve(fallback));
+    assert.match(moved.notice, /程序目录不可写/);
+    assert.equal(fs.existsSync(fallback), true);
+
+    assert.throws(
+      () => resolveDataDir({ preferred: path.join(root, 'p'), env: { COCKPIT_LOADER_DATA_DIR: path.join(blocker, 'sub') }, fallback }),
+      /不可写/,
+    );
+    assert.throws(
+      () => resolveDataDir({ preferred: path.join(blocker, 'pref'), env: {}, fallback: path.join(blocker, 'sub') }),
+      /回退目录也不可用/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('启动时只清理超过 24 小时的旧浏览器临时配置', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-profiles-'));
+  try {
+    const oldDir = path.join(root, 'profile-old');
+    const freshDir = path.join(root, 'profile-fresh');
+    const otherDir = path.join(root, 'keep-old');
+    for (const dir of [oldDir, freshDir, otherDir]) fs.mkdirSync(path.join(dir, 'Default'), { recursive: true });
+    const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(oldDir, old, old);
+    fs.utimesSync(otherDir, old, old);
+    assert.equal(await browserLib.cleanupStaleProfiles({ profileRoot: root, maxAgeMs: 24 * 60 * 60 * 1000 }), 1);
+    assert.equal(fs.existsSync(oldDir), false);
+    assert.equal(fs.existsSync(freshDir), true);
+    assert.equal(fs.existsSync(otherDir), true);
+    assert.equal(await browserLib.cleanupStaleProfiles({ profileRoot: path.join(root, 'missing') }), 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('换取令牌失败重试时会重新检测系统代理，连接检查也强制刷新', { timeout: 30000 }, async () => {
+  let hits = 0;
+  const tokenServer = http.createServer((req, res) => {
+    hits += 1;
+    req.resume();
+    req.on('end', () => {
+      if (hits === 1) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end('{"error":{"message":"temporary"}}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id_token: 'id', access_token: 'access', refresh_token: 'refresh' }));
+    });
+  });
+  await new Promise((resolve) => tokenServer.listen(0, '127.0.0.1', resolve));
+  const previous = process.env.COCKPIT_LOADER_TOKEN_URL;
+  process.env.COCKPIT_LOADER_TOKEN_URL = `http://127.0.0.1:${tokenServer.address().port}/oauth/token`;
+  delete require.cache[require.resolve('../server')];
+  const fresh = require('../server');
+  const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-proxy-'));
+  try {
+    const refreshes = [];
+    const tokens = await fresh.exchangeTokens(
+      { code: 'c', codeVerifier: 'v', redirectUri: 'http://localhost/cb' },
+      {
+        getProxy: (refresh) => {
+          refreshes.push(Boolean(refresh));
+          return null;
+        },
+        log: () => {},
+      },
+    );
+    assert.equal(tokens.id_token, 'id');
+    assert.deepEqual(refreshes, [false, true]);
+    assert.equal(hits, 2);
+
+    const app = fresh.createApp({ toolDir, skipSettingsFile: true, skipCockpitLookup: true, settings: { proxyMode: 'system' } });
+    let calls = 0;
+    app.refreshDetectedProxy = () => {
+      calls += 1;
+      app.detectedProxy = `http://127.0.0.1:${7900 + calls}`;
+      app.detectedProxyAt = Date.now();
+      return app.detectedProxy;
+    };
+    app.detectedProxyAt = Date.now();
+    assert.equal(app.proxyForToken(false), app.detectedProxy);
+    assert.equal(calls, 0);
+    app.detectedProxyAt = Date.now() - 6000;
+    assert.equal(app.proxyForToken(false), 'http://127.0.0.1:7901');
+    assert.equal(calls, 1);
+    assert.equal(app.proxyForToken(true), 'http://127.0.0.1:7902');
+    assert.equal(calls, 2);
+    app.settings.proxyMode = 'none';
+    assert.equal(app.proxyForToken(false), null);
+    assert.equal(calls, 2);
+
+    app.settings.proxyMode = 'system';
+    app.refreshDetectedProxy = () => {
+      calls += 1;
+      app.detectedProxy = 'http://user:secret@127.0.0.1:7890';
+      app.detectedProxyAt = Date.now();
+      return app.detectedProxy;
+    };
+    app.refreshDetectedProxy();
+    const ui = await fresh.startServer(app, { port: 0 });
+    try {
+      const headers = { authorization: `Bearer ${app.apiToken}`, 'content-type': 'application/json' };
+      const state = await fetch(`http://127.0.0.1:${ui.port}/api/state`, { headers }).then((r) => r.json());
+      assert.equal(state.proxy.effective, 'http://***@127.0.0.1:7890');
+      assert.equal(JSON.stringify(state.proxy).includes('secret'), false);
+
+      // 连接检查走一次强制刷新（这里让它返回直连，避免真的去连本机 7890 端口）
+      app.refreshDetectedProxy = () => {
+        calls += 1;
+        app.detectedProxy = null;
+        app.detectedProxyAt = Date.now();
+        return null;
+      };
+      const before = calls;
+      const check = await fetch(`http://127.0.0.1:${ui.port}/api/check-connection`, { method: 'POST', headers, body: '{}' }).then((r) => r.json());
+      assert.equal(calls, before + 1);
+      assert.match(check.message, /经 直连/);
+      assert.equal(check.message.includes('secret'), false);
+    } finally {
+      await ui.close();
+    }
+  } finally {
+    fs.rmSync(toolDir, { recursive: true, force: true });
+    await new Promise((resolve) => tokenServer.close(resolve));
+    if (previous === undefined) delete process.env.COCKPIT_LOADER_TOKEN_URL;
+    else process.env.COCKPIT_LOADER_TOKEN_URL = previous;
+    delete require.cache[require.resolve('../server')];
+  }
+});
+
+test('设置参数校验：非法值拒绝且不改动设置，损坏的配置文件按默认值兜底', async () => {
+  const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-settings-'));
+  try {
+    fs.writeFileSync(
+      path.join(toolDir, 'settings.json'),
+      JSON.stringify({
+        browserId: 'chrome',
+        browserMode: 'weird',
+        autofill: 'yes',
+        timeoutMinutes: 999,
+        proxyMode: 'custom',
+        proxyUrl: 'ftp://bad',
+      }),
+    );
+    const broken = createApp({ toolDir, skipCockpitLookup: true });
+    assert.equal(broken.settings.browserMode, DEFAULT_SETTINGS.browserMode);
+    assert.equal(broken.settings.autofill, DEFAULT_SETTINGS.autofill);
+    assert.equal(broken.settings.timeoutMinutes, DEFAULT_SETTINGS.timeoutMinutes);
+    assert.equal(broken.settings.proxyMode, 'system');
+    assert.equal(broken.settings.proxyUrl, '');
+
+    fs.writeFileSync(
+      path.join(toolDir, 'settings.json'),
+      JSON.stringify({ timeoutMinutes: 12, browserMode: 'manual', proxyMode: 'custom', proxyUrl: 'http://127.0.0.1:7890' }),
+    );
+    const app = createApp({ toolDir, skipCockpitLookup: true });
+    assert.equal(app.settings.timeoutMinutes, 12);
+    assert.equal(app.settings.browserMode, 'manual');
+    assert.equal(app.settings.proxyMode, 'custom');
+    assert.equal(app.settings.proxyUrl, 'http://127.0.0.1:7890');
+
+    const ui = await startServer(app, { port: 0 });
+    const base = `http://127.0.0.1:${ui.port}`;
+    const post = (pathname, body) =>
+      fetch(`${base}${pathname}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${app.apiToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    try {
+      const invalidCases = [
+        [{ timeoutMinutes: 0 }, /1–60/],
+        [{ timeoutMinutes: 61 }, /1–60/],
+        [{ timeoutMinutes: true }, /1–60/],
+        [{ browserMode: 'phone' }, /auto 或 manual/],
+        [{ proxyMode: 'pac' }, /system、none 或 custom/],
+        [{ proxyMode: 'custom', proxyUrl: '' }, /请填写代理地址/],
+        [{ proxyMode: 'custom', proxyUrl: 'ftp://127.0.0.1:21' }, /不支持/],
+        [{ autofill: 'yes' }, /true 或 false/],
+        [{ proxyUrl: { url: 'http://127.0.0.1:7890' } }, /文本/],
+      ];
+      for (const [body, expected] of invalidCases) {
+        const res = await post('/api/settings', body);
+        assert.equal(res.status, 400, JSON.stringify(body));
+        const data = await res.json();
+        assert.match(data.error, expected);
+      }
+      assert.equal(app.settings.timeoutMinutes, 12);
+      assert.equal(app.settings.browserMode, 'manual');
+      assert.equal(app.settings.proxyMode, 'custom');
+
+      const saved = await post('/api/settings', {
+        autoStartOnPaste: false,
+        timeoutMinutes: 8,
+        proxyMode: 'custom',
+        proxyUrl: ' http://u:p@127.0.0.1:7890 ',
+      });
+      assert.equal(saved.status, 200);
+      const savedData = await saved.json();
+      assert.equal(savedData.settings.autoStartOnPaste, false);
+      assert.equal(savedData.settings.timeoutMinutes, 8);
+      assert.equal(savedData.settings.proxyUrl, 'http://u:p@127.0.0.1:7890');
+
+      const state = await fetch(`${base}/api/state`, { headers: { authorization: `Bearer ${app.apiToken}` } }).then((r) => r.json());
+      assert.equal(state.dataDir, toolDir);
+      assert.equal(state.proxy.effective, 'http://***@127.0.0.1:7890');
+      assert.equal(JSON.stringify(state.proxy).includes('u:p'), false);
+    } finally {
+      await ui.close();
+    }
+  } finally {
+    fs.rmSync(toolDir, { recursive: true, force: true });
   }
 });

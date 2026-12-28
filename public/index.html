@@ -141,6 +141,7 @@
 <dialog id="settings-dialog">
   <form method="dialog" onsubmit="return false">
     <h2>设置</h2>
+    <p class="hint mono" id="set-data-dir"></p>
     <label>用于登录的浏览器</label>
     <select id="set-browser"></select>
     <label class="check"><input type="checkbox" id="set-autofill"> 自动填写邮箱 / 密码 / 动态码（识别不了时手动填）</label>
@@ -532,6 +533,7 @@
     });
     if (!state.browsers.length) { var option = el('option', '', '未找到浏览器'); option.value = ''; select.appendChild(option); }
     select.value = s.browserId;
+    $('#set-data-dir').textContent = '数据目录：' + (state.dataDir || '未知');
     $('#set-autofill').checked = Boolean(s.autofill);
     $('#set-auto-start').checked = Boolean(s.autoStartOnPaste);
     $('#set-mode').value = s.browserMode;
@@ -556,20 +558,27 @@
       proxyUrl: $('#set-proxy-url').value.trim(),
     };
     if (payload.proxyMode === 'custom' && !payload.proxyUrl) return toast('请填写代理地址', true);
-    guard(api('/api/settings', payload)).then(function () { dialog.close(); toast('设置已保存'); });
+    api('/api/settings', payload).then(function () {
+      dialog.close();
+      toast('设置已保存');
+    }).catch(function (err) { toast(err.message || String(err), true); });
   });
   $('#btn-check-connection').addEventListener('click', function () {
     var result = $('#check-result');
     result.textContent = '测试中…';
+    result.className = 'hint';
     // 先保存当前填写的代理设置，再按它来测
     var payload = { proxyMode: $('#set-proxy-mode').value, proxyUrl: $('#set-proxy-url').value.trim() };
-    guard(api('/api/settings', payload)).then(function () {
+    api('/api/settings', payload).then(function () {
       return api('/api/check-connection', {});
     }).then(function (data) {
       if (!data) return;
       result.textContent = data.message;
       result.className = data.ok ? 'hint' : 'err';
-    }).catch(function () { result.textContent = '测试失败'; });
+    }).catch(function (err) {
+      result.textContent = err.message || '测试失败';
+      result.className = 'err';
+    });
   });
 
   tick();
