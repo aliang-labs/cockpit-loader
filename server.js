@@ -149,9 +149,20 @@ const DEFAULT_SETTINGS = {
   proxyUrl: '',
   allowedHosts: ['auth.openai.com', '*.openai.com'],
   headless: false,
+  hourlyCheck: false,
 };
 
-const PERSISTED_KEYS = ['browserId', 'browserMode', 'autofill', 'autoStartOnPaste', 'timeoutMinutes', 'skipIfInCockpit', 'proxyMode', 'proxyUrl'];
+const PERSISTED_KEYS = [
+  'browserId',
+  'browserMode',
+  'autofill',
+  'autoStartOnPaste',
+  'timeoutMinutes',
+  'skipIfInCockpit',
+  'proxyMode',
+  'proxyUrl',
+  'hourlyCheck',
+];
 
 // 读取 settings.json 时的宽松校验：无效项忽略并退回默认值，避免手改坏的配置文件导致运行时出错
 function sanitizeSavedSettings(raw) {
@@ -513,6 +524,55 @@ function createApp(options = {}) {
     },
   };
   app.logger = logger;
+
+  // 只在正式实例持有锁时调度。定时检查和手动检查共用同一份结果。
+  const health = { checking: false, lastCheckAt: null, nextCheckAt: null, result: null, error: null };
+  app.health = health;
+  let schedulerStarted = false;
+  let checkTimer = null;
+  const scan = options.scanAccountHealth || cockpitLib.scanAccountHealth;
+  function cancelCheckTimer() {
+    clearTimeout(checkTimer);
+    checkTimer = null;
+    health.nextCheckAt = null;
+  }
+  function scheduleCheck(delay) {
+    cancelCheckTimer();
+    if (!schedulerStarted || !settings.hourlyCheck || health.checking) return;
+    health.nextCheckAt = Date.now() + delay;
+    checkTimer = setTimeout(app.checkHealth, delay);
+    checkTimer.unref();
+  }
+  app.startHealthChecks = () => {
+    schedulerStarted = true;
+    scheduleCheck(5000);
+  };
+  app.stopHealthChecks = () => {
+    schedulerStarted = false;
+    cancelCheckTimer();
+  };
+  app.checkHealth = async () => {
+    if (health.checking) return;
+    health.checking = true;
+    health.error = null;
+    health.result = null;
+    cancelCheckTimer();
+    try {
+      if (!app.cockpitExe) throw new Error('未找到 Cockpit Tools');
+      const result = await scan({ cockpitExe: app.cockpitExe });
+      health.result = result;
+      logger(`授权检查完成，共 ${result.total} 个账号，授权失效 ${result.revoked.length} 个，需核对 ${result.unknown.length} 个`);
+    } catch {
+      health.error = app.cockpitExe ? '无法读取账号列表，请确认 Cockpit Tools 已打开后重试' : '未找到 Cockpit Tools，请检查安装后重启上号器';
+      logger(health.error);
+    } finally {
+      health.lastCheckAt = Date.now();
+      health.checking = false;
+      scheduleCheck(60 * 60 * 1000);
+    }
+  };
+  app.updateCheckSchedule = () => scheduleCheck(5000);
+
   // 记住的浏览器已被卸载时，退回到第一个能找到的
   if (!app.browsers.some((b) => b.id === settings.browserId)) {
     settings.browserId = app.browsers[0] ? app.browsers[0].id : '';
@@ -696,6 +756,7 @@ function buildState(app) {
     cockpitExe: app.cockpitExe,
     cockpitDataDir: app.cockpitDataDir,
     connectionCheck: app.state.connectionCheck,
+    health: app.health,
     platform: process.platform,
   };
 }
@@ -830,6 +891,12 @@ function createRequestHandler(app) {
             await app.refreshCockpitAccounts();
             return sendJson(res, 200, { ok: true, count: app.state.cockpitAccounts ? app.state.cockpitAccounts.length : null });
           }
+          case '/api/account-health': {
+            if (app.health.checking) return sendJson(res, 409, { error: '正在检查授权状态，请稍候' });
+            await app.checkHealth();
+            if (app.health.error) return sendJson(res, 503, { error: app.health.error });
+            return sendJson(res, 200, { ok: true, health: app.health });
+          }
           case '/api/cockpit-push': {
             if (app.state.pushing) return sendJson(res, 409, { error: '正在推送中，请稍候' });
             if (!app.cockpitExe && !app.cockpitSend) return sendJson(res, 400, { error: '没有找到 Cockpit Tools，不能自动推送。请用“复制导入 JSON”手动导入' });
@@ -849,9 +916,11 @@ function createRequestHandler(app) {
             } catch (err) {
               return sendJson(res, 400, { error: err.message || String(err) });
             }
+            const previousCheck = settings.hourlyCheck;
+            if (!app.skipSettingsFile) atomicWrite(app.settingsPath, JSON.stringify(pick({ ...settings, ...patch }, PERSISTED_KEYS), null, 2));
             Object.assign(settings, patch);
+            if (settings.hourlyCheck !== previousCheck) app.updateCheckSchedule();
             app.refreshDetectedProxy();
-            if (!app.skipSettingsFile) atomicWrite(app.settingsPath, JSON.stringify(pick(settings, PERSISTED_KEYS), null, 2));
             runner.refreshCockpitFlags();
             return sendJson(res, 200, { ok: true, settings: pick(settings, PERSISTED_KEYS) });
           }
@@ -933,6 +1002,7 @@ async function startServer(app, { port = 0, host = '127.0.0.1' } = {}) {
     url: `${app.baseUrl}/#t=${app.apiToken}`,
     close: () =>
       new Promise((resolve) => {
+        app.stopHealthChecks();
         if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
         server.close(() => resolve());
       }),
@@ -970,6 +1040,7 @@ function main() {
         return;
       }
       process.once('exit', lock.release);
+      app.startHealthChecks();
       console.log('');
       console.log('  Cockpit Tools 上号器 已启动');
       console.log(`  界面地址：${ui.url}`);

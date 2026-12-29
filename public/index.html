@@ -18,6 +18,10 @@
   h2 { font-size: 15px; margin: 0 0 10px; }
   main { max-width: 1180px; margin: 0 auto; padding: 18px 24px 60px; display: grid; gap: 16px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  #health h2, #health-meta { margin: 0; }
+  #health-details { margin-top: 8px; overflow-wrap: anywhere; }
+  #health-details summary { cursor: pointer; color: var(--primary); }
+  #health-list { padding-left: 20px; margin: 6px 0; max-height: 180px; overflow: auto; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .between { justify-content: space-between; }
   button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; cursor: pointer; color: var(--text); }
@@ -72,6 +76,25 @@
 </header>
 
 <main>
+  <section class="card" id="health">
+    <div class="row between">
+      <div class="row">
+        <h2>授权检查</h2>
+        <span id="health-summary" class="badge" role="status">尚未检查</span>
+      </div>
+      <div class="row">
+        <button id="health-open" hidden>在 Cockpit 中核对</button>
+        <button id="health-check" disabled>立即检查</button>
+      </div>
+    </div>
+    <p id="health-meta" class="hint">仅读取 Cockpit 缓存，不会发起登录。</p>
+    <details id="health-details" hidden>
+      <summary>查看需处理的账号</summary>
+      <ul id="health-list"></ul>
+      <p class="hint">请在 Cockpit 账号卡片上核对状态。若显示“授权异常”，请点击“重新授权”并在浏览器中完成确认。</p>
+    </details>
+  </section>
+
   <section class="card">
     <h2>1. 粘贴账号</h2>
     <p class="hint">直接把整张卡密贴进来即可，<code>=== 卡密内容 ===</code> 这样的标题行会自动跳过；粘贴后会自动加入队列并开始上号（可在设置里关闭）。格式：<code>邮箱----密码----2FA 密钥</code>，密钥前面有没有“2FA：”都行，没有 2FA 的账号只写前两段。多个账号请分行。</p>
@@ -154,6 +177,8 @@
     <label>每个账号的超时（分钟）</label>
     <input type="number" id="set-timeout" min="1" max="60">
     <label class="check"><input type="checkbox" id="set-skip"> 跳过已经在 Cockpit Tools 里的账号</label>
+    <label class="check"><input type="checkbox" id="set-hourly-check"> 每小时检查一次 Cockpit 授权状态</label>
+    <p class="hint">仅在上号器运行时检查。结果显示在首页，授权异常时请在 Cockpit 中确认。</p>
     <label>换取令牌时走的代理（浏览器不受影响，照常用系统代理）</label>
     <select id="set-proxy-mode">
       <option value="system">跟随系统代理</option>
@@ -266,6 +291,55 @@
     var cockpit = $('#cockpit-badge');
     cockpit.textContent = state.cockpitExe ? '已检测到 Cockpit Tools' : '未找到 Cockpit Tools（不能自动推送，只能手动复制 JSON）';
     cockpit.className = 'badge' + (state.cockpitExe ? '' : 'warn');
+  }
+
+  var lastHealthSignature = '';
+  var checkingManually = false;
+
+  function renderHealth() {
+    var h = state.health;
+    var checking = checkingManually || h.checking;
+    var key = JSON.stringify([h, checking, state.settings.hourlyCheck, Boolean(state.cockpitExe)]);
+    if (key === lastHealthSignature) return;
+    lastHealthSignature = key;
+    var r = h.result;
+    var badgeEl = $('#health-summary');
+    var issues = r && (r.revoked.length || r.unknown.length);
+    var summary = '尚未检查';
+    var kind = '';
+    if (checking) {
+      summary = '正在检查…';
+      kind = 'info';
+    } else if (h.error) {
+      summary = '检查失败';
+      kind = 'bad';
+    } else if (r) {
+      if (!r.total) summary = 'Cockpit 中暂无账号';
+      else if (!issues) { summary = r.total + ' 个账号的额度缓存可用'; kind = 'ok'; }
+      else {
+        summary = '共 ' + r.total + ' 个 · 授权失效 ' + r.revoked.length + ' 个 · 需核对 ' + r.unknown.length + ' 个';
+        kind = r.revoked.length ? 'bad' : 'warn';
+      }
+    }
+    badgeEl.textContent = summary;
+    badgeEl.className = 'badge ' + kind;
+    document.title = (issues || h.error ? '【授权需核对】' : '') + 'Cockpit Tools 上号器';
+    var meta = [];
+    if (h.error && !checking) meta.push(h.error);
+    if (h.lastCheckAt) meta.push('上次检查 ' + new Date(h.lastCheckAt).toLocaleString('zh-CN'));
+    if (r && r.oldestCacheAt) meta.push('最早缓存 ' + new Date(r.oldestCacheAt).toLocaleString('zh-CN'));
+    if (h.nextCheckAt) meta.push('下次检查 ' + new Date(h.nextCheckAt).toLocaleString('zh-CN'));
+    else if (!state.settings.hourlyCheck) meta.push('每小时检查已关闭，可在设置中开启');
+    meta.push('仅读取 Cockpit 缓存，不会发起登录。');
+    $('#health-meta').textContent = meta.join(' · ');
+    $('#health-check').disabled = checking;
+    $('#health-open').hidden = !state.cockpitExe || checking || !(issues || h.error);
+    $('#health-details').hidden = checking || !issues;
+    var list = $('#health-list');
+    list.textContent = '';
+    if (!issues || checking) return;
+    r.revoked.forEach(function (email) { list.appendChild(el('li', 'err', email + ' · 授权已失效')); });
+    r.unknown.forEach(function (item) { list.appendChild(el('li', '', item.email + ' · ' + item.reason)); });
   }
 
   var lastQueueSignature = null;
@@ -480,6 +554,7 @@
   function render() {
     if (!state) return;
     renderHeader();
+    renderHealth();
     renderQueue();
     renderCurrent();
     renderImport();
@@ -582,6 +657,16 @@
   $('#btn-stop').addEventListener('click', function () { guard(api('/api/queue', { action: 'stop' })).then(function () { toast('正在停止'); }); });
   $('#btn-clear-finished').addEventListener('click', function () { guard(api('/api/queue', { action: 'clear-finished' })); });
   $('#btn-refresh-cockpit').addEventListener('click', function () { guard(api('/api/refresh-cockpit', {})).then(function () { toast('已刷新'); }); });
+  $('#health-check').addEventListener('click', function () {
+    checkingManually = true;
+    renderHealth();
+    guard(api('/api/account-health', {})).then(function (data) {
+      checkingManually = false;
+      if (data) state.health = data.health;
+      renderHealth();
+    });
+  });
+  $('#health-open').addEventListener('click', function () { guard(api('/api/open', { target: 'cockpit' })); });
 
   document.querySelectorAll('[data-copy]').forEach(function (button) {
     button.addEventListener('click', function () {
@@ -646,6 +731,7 @@
     $('#set-mode').value = s.browserMode;
     $('#set-timeout').value = s.timeoutMinutes;
     $('#set-skip').checked = Boolean(s.skipIfInCockpit);
+    $('#set-hourly-check').checked = Boolean(s.hourlyCheck);
     $('#set-proxy-mode').value = s.proxyMode;
     $('#set-proxy-url').value = s.proxyUrl || '';
     $('#check-result').textContent = state.connectionCheck ? state.connectionCheck.message : ('检测到的系统代理：' + ((state.proxy || {}).detected || '无'));
@@ -661,6 +747,7 @@
       browserMode: $('#set-mode').value,
       timeoutMinutes: Number($('#set-timeout').value) || 5,
       skipIfInCockpit: $('#set-skip').checked,
+      hourlyCheck: $('#set-hourly-check').checked,
       proxyMode: $('#set-proxy-mode').value,
       proxyUrl: $('#set-proxy-url').value.trim(),
     };
