@@ -19,6 +19,8 @@
   main { max-width: 1180px; margin: 0 auto; padding: 18px 24px 60px; display: grid; gap: 16px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
   #health h2, #health-meta { margin: 0; }
+  #renewal { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+  #renewal-meta { margin: 0; }
   #health-details { margin-top: 8px; overflow-wrap: anywhere; }
   #health-details summary { cursor: pointer; color: var(--primary); }
   #health-list { padding-left: 20px; margin: 6px 0; max-height: 180px; overflow: auto; }
@@ -60,7 +62,7 @@
   dialog input[type="text"], dialog input[type="number"], dialog select { width: 100%; font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
   dialog .check { display: flex; align-items: center; gap: 8px; margin: 10px 0; font-weight: 400; }
   dialog .check input { width: auto; }
-  dialog .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  dialog .foot { display: flex; justify-content: flex-end; gap: 8px; position: sticky; bottom: -22px; margin: 14px -24px -22px; padding: 12px 24px; background: #fff; border-top: 1px solid var(--line); }
   #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: #1b2129; color: #fff; padding: 10px 18px; border-radius: 10px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 80vw; }
   #toast.show { opacity: 1; }
 </style>
@@ -93,6 +95,14 @@
       <ul id="health-list"></ul>
       <p class="hint">请在 Cockpit 账号卡片上核对状态。若显示“授权异常”，请点击“重新授权”并在浏览器中完成确认。</p>
     </details>
+    <div id="renewal" hidden>
+      <div class="row">
+        <strong>自动续期</strong>
+        <span class="badge" id="renewal-status" role="status"></span>
+        <span id="renewal-message"></span>
+      </div>
+      <p id="renewal-meta" class="hint"></p>
+    </div>
   </section>
 
   <section class="card">
@@ -178,7 +188,9 @@
     <input type="number" id="set-timeout" min="1" max="60">
     <label class="check"><input type="checkbox" id="set-skip"> 跳过已经在 Cockpit Tools 里的账号</label>
     <label class="check"><input type="checkbox" id="set-hourly-check"> 每小时检查一次 Cockpit 授权状态</label>
-    <p class="hint">仅在上号器运行时检查。结果显示在首页，授权异常时请在 Cockpit 中确认。</p>
+    <p class="hint">仅读取本机所有账号的额度缓存。手动检查也不会触发续期。</p>
+    <label class="check"><input type="checkbox" id="set-auto-renew"> 为默认实例的个人账号自动续期</label>
+    <p class="hint">每小时由 Cockpit 联网刷新该账号的额度，按需续期。使用 API 服务时跳过。两个开关相互独立，退出上号器后停止。</p>
     <label>换取令牌时走的代理（浏览器不受影响，照常用系统代理）</label>
     <select id="set-proxy-mode">
       <option value="system">跟随系统代理</option>
@@ -298,8 +310,9 @@
 
   function renderHealth() {
     var h = state.health;
+    var renewal = state.renewal;
     var checking = checkingManually || h.checking;
-    var key = JSON.stringify([h, checking, state.settings.hourlyCheck, Boolean(state.cockpitExe)]);
+    var key = JSON.stringify([h, checking, state.settings.hourlyCheck, renewal, state.settings.autoRenew, Boolean(state.cockpitExe)]);
     if (key === lastHealthSignature) return;
     lastHealthSignature = key;
     var r = h.result;
@@ -323,17 +336,35 @@
     }
     badgeEl.textContent = summary;
     badgeEl.className = 'badge ' + kind;
-    document.title = (issues || h.error ? '【授权需核对】' : '') + 'Cockpit Tools 上号器';
+    var needsReview = state.settings.autoRenew && renewal.result && renewal.result.status === 'review';
+    document.title = (issues || h.error || needsReview ? '【授权需核对】' : '') + 'Cockpit Tools 上号器';
     var meta = [];
     if (h.error && !checking) meta.push(h.error);
     if (h.lastCheckAt) meta.push('上次检查 ' + new Date(h.lastCheckAt).toLocaleString('zh-CN'));
     if (r && r.oldestCacheAt) meta.push('最早缓存 ' + new Date(r.oldestCacheAt).toLocaleString('zh-CN'));
     if (h.nextCheckAt) meta.push('下次检查 ' + new Date(h.nextCheckAt).toLocaleString('zh-CN'));
     else if (!state.settings.hourlyCheck) meta.push('每小时检查已关闭，可在设置中开启');
-    meta.push('仅读取 Cockpit 缓存，不会发起登录。');
+    meta.push('授权检查仅读取 Cockpit 缓存，不会发起登录。');
     $('#health-meta').textContent = meta.join(' · ');
     $('#health-check').disabled = checking;
-    $('#health-open').hidden = !state.cockpitExe || checking || !(issues || h.error);
+    $('#health-open').hidden = !state.cockpitExe || checking || !(issues || h.error || needsReview);
+    $('#renewal').hidden = !state.settings.autoRenew;
+    if (state.settings.autoRenew) {
+      var outcome = renewal.result;
+      var label = '等待执行';
+      var color = 'info';
+      if (renewal.checking) label = '正在核对';
+      else if (needsReview) { label = '需核对'; color = 'warn'; }
+      else if (outcome && outcome.status === 'updated') { label = '已完成'; color = 'ok'; }
+      else if (outcome) { label = '已跳过'; color = ''; }
+      $('#renewal-status').textContent = label;
+      $('#renewal-status').className = 'badge ' + color;
+      $('#renewal-message').textContent = renewal.checking || !outcome ? '仅处理默认实例绑定的个人账号。' : outcome.message;
+      var timing = [];
+      if (renewal.lastCheckAt) timing.push('上次执行 ' + new Date(renewal.lastCheckAt).toLocaleString('zh-CN'));
+      if (renewal.nextCheckAt) timing.push('下次执行 ' + new Date(renewal.nextCheckAt).toLocaleString('zh-CN'));
+      $('#renewal-meta').textContent = timing.join(' · ');
+    }
     $('#health-details').hidden = checking || !issues;
     var list = $('#health-list');
     list.textContent = '';
@@ -732,6 +763,7 @@
     $('#set-timeout').value = s.timeoutMinutes;
     $('#set-skip').checked = Boolean(s.skipIfInCockpit);
     $('#set-hourly-check').checked = Boolean(s.hourlyCheck);
+    $('#set-auto-renew').checked = Boolean(s.autoRenew);
     $('#set-proxy-mode').value = s.proxyMode;
     $('#set-proxy-url').value = s.proxyUrl || '';
     $('#check-result').textContent = state.connectionCheck ? state.connectionCheck.message : ('检测到的系统代理：' + ((state.proxy || {}).detected || '无'));
@@ -748,11 +780,16 @@
       timeoutMinutes: Number($('#set-timeout').value) || 5,
       skipIfInCockpit: $('#set-skip').checked,
       hourlyCheck: $('#set-hourly-check').checked,
+      autoRenew: $('#set-auto-renew').checked,
       proxyMode: $('#set-proxy-mode').value,
       proxyUrl: $('#set-proxy-url').value.trim(),
     };
     if (payload.proxyMode === 'custom' && !payload.proxyUrl) return toast('请填写代理地址', true);
-    api('/api/settings', payload).then(function () {
+    api('/api/settings', payload).then(function (data) {
+      Object.assign(state.settings, data.settings);
+      state.health = data.health;
+      state.renewal = data.renewal;
+      renderHealth();
       dialog.close();
       toast('设置已保存');
     }).catch(function (err) { toast(err.message || String(err), true); });

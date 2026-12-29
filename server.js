@@ -150,6 +150,7 @@ const DEFAULT_SETTINGS = {
   allowedHosts: ['auth.openai.com', '*.openai.com'],
   headless: false,
   hourlyCheck: false,
+  autoRenew: false,
 };
 
 const PERSISTED_KEYS = [
@@ -162,6 +163,7 @@ const PERSISTED_KEYS = [
   'proxyMode',
   'proxyUrl',
   'hourlyCheck',
+  'autoRenew',
 ];
 
 // 读取 settings.json 时的宽松校验：无效项忽略并退回默认值，避免手改坏的配置文件导致运行时出错
@@ -525,40 +527,70 @@ function createApp(options = {}) {
   };
   app.logger = logger;
 
-  // 只在正式实例持有锁时调度。定时检查和手动检查共用同一份结果。
+  // 只在正式实例持有锁时调度。只读检查和默认账号续期各自计时。
   const health = { checking: false, lastCheckAt: null, nextCheckAt: null, result: null, error: null };
+  const renewal = { checking: false, lastCheckAt: null, nextCheckAt: null, result: null };
   app.health = health;
+  app.renewal = renewal;
   let schedulerStarted = false;
-  let checkTimer = null;
   const scan = options.scanAccountHealth || cockpitLib.scanAccountHealth;
-  function cancelCheckTimer() {
-    clearTimeout(checkTimer);
-    checkTimer = null;
-    health.nextCheckAt = null;
+  const renew = options.renewDefaultAccount || cockpitLib.renewDefaultAccount;
+  function makeSchedule(state, key, run) {
+    let timer;
+    return (delay) => {
+      clearTimeout(timer);
+      state.nextCheckAt = null;
+      if (delay == null || !schedulerStarted || !settings[key] || state.checking) return;
+      state.nextCheckAt = Date.now() + delay;
+      timer = setTimeout(run, delay);
+      timer.unref();
+    };
   }
-  function scheduleCheck(delay) {
-    cancelCheckTimer();
-    if (!schedulerStarted || !settings.hourlyCheck || health.checking) return;
-    health.nextCheckAt = Date.now() + delay;
-    checkTimer = setTimeout(app.checkHealth, delay);
-    checkTimer.unref();
+  const scheduleCheck = makeSchedule(health, 'hourlyCheck', () => app.checkHealth());
+  let renewalGeneration = 0;
+  let pendingRenewal;
+  const scheduleRenewal = makeSchedule(renewal, 'autoRenew', () => { pendingRenewal = runRenewal(); });
+  async function runRenewal() {
+    const generation = renewalGeneration;
+    const isEnabled = () => schedulerStarted && settings.autoRenew && generation === renewalGeneration;
+    if (!isEnabled() || renewal.checking) return;
+    renewal.checking = true;
+    renewal.nextCheckAt = null;
+    let result;
+    try {
+      result = app.cockpitExe
+        ? await renew({ cockpitExe: app.cockpitExe, isEnabled })
+        : { status: 'review', message: '未找到 Cockpit Tools，请检查安装后重启上号器。' };
+    } catch {
+      result = { status: 'review', message: '无法完成按需续期，请在 Cockpit 核对。' };
+    }
+    renewal.checking = false;
+    if (!isEnabled()) return scheduleRenewal(5000);
+    renewal.lastCheckAt = Date.now();
+    renewal.result = result;
+    logger('自动续期 · ' + result.message);
+    scheduleRenewal(60 * 60 * 1000);
   }
   app.startHealthChecks = () => {
     schedulerStarted = true;
+    scheduleRenewal(5000);
     scheduleCheck(5000);
   };
   app.stopHealthChecks = () => {
     schedulerStarted = false;
-    cancelCheckTimer();
+    renewalGeneration++;
+    scheduleRenewal();
+    scheduleCheck();
   };
   app.checkHealth = async () => {
     if (health.checking) return;
     health.checking = true;
     health.error = null;
     health.result = null;
-    cancelCheckTimer();
+    scheduleCheck();
     try {
       if (!app.cockpitExe) throw new Error('未找到 Cockpit Tools');
+      if (renewal.checking) await pendingRenewal;
       const result = await scan({ cockpitExe: app.cockpitExe });
       health.result = result;
       logger(`授权检查完成，共 ${result.total} 个账号，授权失效 ${result.revoked.length} 个，需核对 ${result.unknown.length} 个`);
@@ -572,6 +604,12 @@ function createApp(options = {}) {
     }
   };
   app.updateCheckSchedule = () => scheduleCheck(5000);
+  app.updateRenewalSchedule = () => {
+    renewalGeneration++;
+    renewal.lastCheckAt = null;
+    renewal.result = null;
+    scheduleRenewal(5000);
+  };
 
   // 记住的浏览器已被卸载时，退回到第一个能找到的
   if (!app.browsers.some((b) => b.id === settings.browserId)) {
@@ -757,6 +795,7 @@ function buildState(app) {
     cockpitDataDir: app.cockpitDataDir,
     connectionCheck: app.state.connectionCheck,
     health: app.health,
+    renewal: app.renewal,
     platform: process.platform,
   };
 }
@@ -917,12 +956,14 @@ function createRequestHandler(app) {
               return sendJson(res, 400, { error: err.message || String(err) });
             }
             const previousCheck = settings.hourlyCheck;
+            const previousRenew = settings.autoRenew;
             if (!app.skipSettingsFile) atomicWrite(app.settingsPath, JSON.stringify(pick({ ...settings, ...patch }, PERSISTED_KEYS), null, 2));
             Object.assign(settings, patch);
+            if (settings.autoRenew !== previousRenew) app.updateRenewalSchedule();
             if (settings.hourlyCheck !== previousCheck) app.updateCheckSchedule();
             app.refreshDetectedProxy();
             runner.refreshCockpitFlags();
-            return sendJson(res, 200, { ok: true, settings: pick(settings, PERSISTED_KEYS) });
+            return sendJson(res, 200, { ok: true, settings: pick(settings, PERSISTED_KEYS), health: app.health, renewal: app.renewal });
           }
           case '/api/check-connection': {
             app.state.connectionCheck = await probeTokenEndpoint(app.proxyForToken(true));
