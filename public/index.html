@@ -23,7 +23,11 @@
   #renewal-meta { margin: 0; }
   #health-details { margin-top: 8px; overflow-wrap: anywhere; }
   #health-details summary { cursor: pointer; color: var(--primary); }
-  #health-list { padding-left: 20px; margin: 6px 0; max-height: 180px; overflow: auto; }
+  #health-list { padding: 0; margin: 6px 0; max-height: 180px; overflow: auto; }
+  #health-list li { padding: 4px 0; }
+  #health-list li span { flex: 1 1 220px; min-width: 0; max-width: 440px; }
+  #health-handoff { color: var(--primary); overflow-wrap: anywhere; }
+  #health-handoff:empty { display: none; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .between { justify-content: space-between; }
   button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; cursor: pointer; color: var(--text); }
@@ -90,10 +94,11 @@
       </div>
     </div>
     <p id="health-meta" class="hint">仅读取 Cockpit 缓存，不会发起登录。</p>
+    <p id="health-handoff" class="hint" role="status"></p>
     <details id="health-details" hidden>
       <summary>查看需处理的账号</summary>
       <ul id="health-list"></ul>
-      <p class="hint">请在 Cockpit 账号卡片上核对状态。若显示“授权异常”，请点击“重新授权”并在浏览器中完成确认。</p>
+      <p class="hint">「去重新授权」会复制该行邮箱并打开 Cockpit。粘贴邮箱搜索账号，若卡片显示“授权异常”，再点“重新授权”。切回本页后会自动复查一次。</p>
     </details>
     <div id="renewal" hidden>
       <div class="row">
@@ -307,12 +312,15 @@
 
   var lastHealthSignature = '';
   var checkingManually = false;
+  var reauth = null;
+  var recheckTimer = null;
 
   function renderHealth() {
     var h = state.health;
     var renewal = state.renewal;
     var checking = checkingManually || h.checking;
-    var key = JSON.stringify([h, checking, state.settings.hourlyCheck, renewal, state.settings.autoRenew, Boolean(state.cockpitExe)]);
+    var opening = Boolean(reauth && reauth.opening);
+    var key = JSON.stringify([h, checking, opening, state.settings.hourlyCheck, renewal, state.settings.autoRenew, Boolean(state.cockpitExe)]);
     if (key === lastHealthSignature) return;
     lastHealthSignature = key;
     var r = h.result;
@@ -346,7 +354,8 @@
     else if (!state.settings.hourlyCheck) meta.push('每小时检查已关闭，可在设置中开启');
     meta.push('授权检查仅读取 Cockpit 缓存，不会发起登录。');
     $('#health-meta').textContent = meta.join(' · ');
-    $('#health-check').disabled = checking;
+    $('#health-check').disabled = checking || opening;
+    $('#health-open').disabled = opening;
     $('#health-open').hidden = !state.cockpitExe || checking || !(issues || h.error || needsReview);
     $('#renewal').hidden = !state.settings.autoRenew;
     if (state.settings.autoRenew) {
@@ -369,8 +378,20 @@
     var list = $('#health-list');
     list.textContent = '';
     if (!issues || checking) return;
-    r.revoked.forEach(function (email) { list.appendChild(el('li', 'err', email + ' · 授权已失效')); });
-    r.unknown.forEach(function (item) { list.appendChild(el('li', '', item.email + ' · ' + item.reason)); });
+    function addIssue(email, reason, kind) {
+      var row = el('li', 'row');
+      row.appendChild(el('span', kind, email + ' · ' + reason));
+      if (state.cockpitExe && /^[^\s@\x00-\x1f]+@[^\s@\x00-\x1f]+\.[^\s@\x00-\x1f]+$/.test(email)) {
+        var button = el('button', 'small', '去重新授权');
+        button.title = '复制 ' + email + ' 并打开 Cockpit';
+        button.disabled = opening;
+        button.addEventListener('click', function () { startReauth(email); });
+        row.appendChild(button);
+      }
+      list.appendChild(row);
+    }
+    r.revoked.forEach(function (email) { addIssue(email, '授权已失效', 'err'); });
+    r.unknown.forEach(function (item) { addIssue(item.email, item.reason, ''); });
   }
 
   var lastQueueSignature = null;
@@ -688,15 +709,62 @@
   $('#btn-stop').addEventListener('click', function () { guard(api('/api/queue', { action: 'stop' })).then(function () { toast('正在停止'); }); });
   $('#btn-clear-finished').addEventListener('click', function () { guard(api('/api/queue', { action: 'clear-finished' })); });
   $('#btn-refresh-cockpit').addEventListener('click', function () { guard(api('/api/refresh-cockpit', {})).then(function () { toast('已刷新'); }); });
-  $('#health-check').addEventListener('click', function () {
+  function checkHealth(afterReturn) {
+    clearTimeout(recheckTimer);
+    reauth = null;
+    $('#health-handoff').textContent = '';
     checkingManually = true;
     renderHealth();
     guard(api('/api/account-health', {})).then(function (data) {
       checkingManually = false;
       if (data) state.health = data.health;
       renderHealth();
+      if (data && afterReturn) toast('已自动复查 Cockpit 缓存，授权状态以账号卡片为准');
     });
+  }
+
+  function startReauth(email) {
+    if (reauth && reauth.opening) return;
+    clearTimeout(recheckTimer);
+    // Cockpit 可能在启动请求返回前就已切到前台。
+    reauth = { opening: true, left: false };
+    $('#health-handoff').textContent = '正在复制邮箱并打开 Cockpit…';
+    renderHealth();
+    guard(api('/api/open', { target: 'cockpit-reauth', email: email })).then(function (data) {
+      if (data) {
+        reauth.opening = false;
+        $('#health-handoff').textContent = '已复制 ' + email + '。请在 Cockpit 中粘贴搜索并手动确认，切回本页后将自动复查。';
+        scheduleRecheck();
+      } else {
+        reauth = null;
+        $('#health-handoff').textContent = '';
+      }
+      renderHealth();
+    });
+  }
+
+  function markAway() {
+    if (reauth) reauth.left = true;
+    clearTimeout(recheckTimer);
+  }
+
+  function scheduleRecheck() {
+    if (!reauth || reauth.opening || !reauth.left || document.hidden || !document.hasFocus()) return;
+    clearTimeout(recheckTimer);
+    recheckTimer = setTimeout(function () {
+      if (document.hidden || !document.hasFocus()) return;
+      if (state.health.checking) return scheduleRecheck();
+      checkHealth(true);
+    }, 1000);
+  }
+
+  window.addEventListener('blur', markAway);
+  window.addEventListener('focus', scheduleRecheck);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) markAway();
+    else scheduleRecheck();
   });
+  $('#health-check').addEventListener('click', function () { checkHealth(false); });
   $('#health-open').addEventListener('click', function () { guard(api('/api/open', { target: 'cockpit' })); });
 
   document.querySelectorAll('[data-copy]').forEach(function (button) {

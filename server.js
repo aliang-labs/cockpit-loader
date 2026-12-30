@@ -5,6 +5,7 @@
 // 本地开一个只监听 127.0.0.1 的小服务：给界面提供 API，同时接收 OAuth 回调。
 
 const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -359,15 +360,22 @@ async function probeTokenEndpoint(proxy) {
 function setClipboard(text) {
   return new Promise((resolve, reject) => {
     const script =
-      '[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); if ($t.Length -gt 0) { Set-Clipboard -Value $t }';
+      '[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); if ($t.Length -gt 0) { Set-Clipboard -Value $t -ErrorAction Stop }';
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       stdio: ['pipe', 'ignore', 'ignore'],
       windowsHide: true,
     });
     child.on('error', reject);
+    child.stdin.on('error', reject);
     child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error('写入剪贴板失败'))));
     child.stdin.end(text, 'utf8');
   });
+}
+
+async function openCockpit(exe) {
+  const child = spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: true });
+  await once(child, 'spawn');
+  child.unref();
 }
 
 function openExternal(target) {
@@ -506,6 +514,8 @@ function createApp(options = {}) {
     browsers: browserLib.detectBrowsers(),
     cockpitDataDir: options.cockpitDataDir || path.join(os.homedir(), '.cockpit_tools'),
     cockpitExe: options.skipCockpitLookup ? null : findCockpitExecutable(),
+    setClipboard,
+    openCockpit,
     cockpitSend: options.cockpitSend || null,
     baseUrl: 'http://127.0.0.1',
     detectedProxy: null,
@@ -842,6 +852,7 @@ function validateSettingsPatch(app, body) {
 function createRequestHandler(app) {
   const { runner, settings } = app;
   const indexFile = path.join(assetDir, 'public', 'index.html');
+  let openingCockpit = false;
 
   return async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -1001,9 +1012,32 @@ function createRequestHandler(app) {
             if (body.target === 'output') {
               if (!app.state.runDir) return sendJson(res, 400, { error: '还没有输出目录' });
               openFolder(app.state.runDir);
-            } else if (body.target === 'cockpit') {
+            } else if (body.target === 'cockpit' || body.target === 'cockpit-reauth') {
               if (!app.cockpitExe) return sendJson(res, 400, { error: '没有找到 Cockpit Tools 的安装位置' });
-              spawn(app.cockpitExe, [], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+              if (openingCockpit) return sendJson(res, 409, { error: '正在打开 Cockpit，请稍候' });
+              const reauth = body.target === 'cockpit-reauth';
+              if (reauth) {
+                const { email } = body;
+                const result = app.health.result;
+                if (!result || typeof email !== 'string' || !/^[^\s@\x00-\x1f]+@[^\s@\x00-\x1f]+\.[^\s@\x00-\x1f]+$/.test(email) ||
+                    !(result.revoked.includes(email) || result.unknown.some((item) => item.email === email))) {
+                  return sendJson(res, 409, { error: '请重新检查，并从需处理的账号中选择有效邮箱' });
+                }
+              }
+              openingCockpit = true;
+              let copied = false;
+              try {
+                if (reauth) {
+                  await app.setClipboard(body.email);
+                  copied = true;
+                }
+                await app.openCockpit(app.cockpitExe);
+              } catch {
+                if (reauth && !copied) return sendJson(res, 500, { error: '邮箱复制失败，请重试或手动复制后点击「在 Cockpit 中核对」' });
+                return sendJson(res, 500, { error: (copied ? '邮箱已复制，' : '') + '无法打开 Cockpit Tools，请手动打开' });
+              } finally {
+                openingCockpit = false;
+              }
             } else if (body.target === 'link') {
               const account = runner.current ? runner.current.account : null;
               if (!account || !account.authUrl) return sendJson(res, 400, { error: '当前账号没有可用的授权链接' });

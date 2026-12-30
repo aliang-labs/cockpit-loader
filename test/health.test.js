@@ -269,12 +269,8 @@ test('检查未完成时关闭服务，结果返回后不会重启定时器', as
   assert.equal(app.health.nextCheckAt, null);
 });
 
-test('检查接口要求鉴权、拒绝并发，失败后清除旧结论，设置可保存和关闭', async (t) => {
-  let finish;
-  const app = makeApp(t, () => finish ? issue : new Promise((resolve) => { finish = resolve; }));
-  const ui = await startServer(app);
-  app.startHealthChecks();
-  const request = (route, body, auth = true) => new Promise((resolve, reject) => {
+function requestFor(app) {
+  return (route, body, auth = true) => new Promise((resolve, reject) => {
     const req = http.request(app.baseUrl + route, {
       method: body ? 'POST' : 'GET',
       agent: false,
@@ -288,6 +284,77 @@ test('检查接口要求鉴权、拒绝并发，失败后清除旧结论，设�
     req.on('error', reject);
     req.end(JSON.stringify(body));
   });
+}
+
+test('去重新授权只复制最新异常列表中的邮箱，再打开 Cockpit，不触发续期或队列', async (t) => {
+  const other = 'review+2@example.com';
+  const app = makeApp(t, async () => ({ ...issue, total: 3, unknown: [{ email: other }, { email: '账号 #3' }] }));
+  const calls = [];
+  app.setClipboard = async (email) => calls.push(['copy', email]);
+  app.openCockpit = async (...args) => calls.push(['open', ...args]);
+  const ui = await startServer(app);
+  t.after(() => ui.close());
+  const request = requestFor(app);
+  const open = (email, auth) => request('/api/open', { target: 'cockpit-reauth', email }, auth);
+  assert.equal((await open(other, false)).status, 401);
+  assert.equal((await open(other)).status, 409);
+  await app.checkHealth();
+  for (const email of ['账号 #3', undefined, 'unlisted@example.com', ['user@example.com']]) {
+    assert.equal((await open(email)).status, 409);
+  }
+  assert.deepEqual(calls, []);
+  for (const email of [...issue.revoked, other]) {
+    assert.deepEqual(await open(email), { status: 200, data: { ok: true } });
+    assert.deepEqual(calls.splice(0), [['copy', email], ['open', 'mock.exe']]);
+  }
+  app.health.result = { total: 3, revoked: [], unknown: [] };
+  assert.equal((await open(other)).status, 409);
+  assert.equal((await request('/api/open', { target: 'cockpit' })).status, 200);
+  assert.deepEqual(calls, [['open', 'mock.exe']]);
+  assert.equal(app.renewal.lastCheckAt, null);
+  assert.equal(app.runner.accounts.length, 0);
+  assert.doesNotMatch(JSON.stringify(app.log), /@example/);
+});
+
+test('去重新授权拒绝并发，复制和打开失败均给出可重试的提示', async (t) => {
+  const app = makeApp(t, async () => issue);
+  const ui = await startServer(app);
+  t.after(() => ui.close());
+  await app.checkHealth();
+  const open = () => requestFor(app)('/api/open', { target: 'cockpit-reauth', email: issue.revoked[0] });
+  let copying, finish;
+  const started = new Promise((resolve) => { copying = resolve; });
+  const blocked = new Promise((resolve) => { finish = resolve; });
+  app.setClipboard = async () => { copying(); await blocked; throw new Error('private-value'); };
+  let launches = 0;
+  app.openCockpit = async () => { launches++; throw new Error('private-value'); };
+  const pending = open();
+  await Promise.race([started, pending]);
+  app.setClipboard = async () => { throw new Error('unexpected second copy'); };
+  assert.equal((await open()).status, 409);
+  finish();
+  const failedCopy = await pending;
+  assert.equal(failedCopy.status, 500);
+  assert.match(failedCopy.data.error, /复制失败/);
+  assert.equal(launches, 0);
+  app.setClipboard = async () => {};
+  const failedOpen = await open();
+  assert.equal(failedOpen.status, 500);
+  assert.match(failedOpen.data.error, /邮箱已复制.*Cockpit/);
+  assert.doesNotMatch(JSON.stringify([failedCopy, failedOpen]), /private-value/);
+  assert.equal(launches, 1);
+  app.cockpitExe = null;
+  app.setClipboard = t.mock.fn();
+  assert.equal((await open()).status, 400);
+  assert.equal(app.setClipboard.mock.callCount(), 0);
+});
+
+test('检查接口要求鉴权、拒绝并发，失败后清除旧结论，设置可保存和关闭', async (t) => {
+  let finish;
+  const app = makeApp(t, () => finish ? issue : new Promise((resolve) => { finish = resolve; }));
+  const ui = await startServer(app);
+  app.startHealthChecks();
+  const request = requestFor(app);
   try {
     assert.equal(app.settings.hourlyCheck, false);
     assert.equal(app.settings.autoRenew, false);
